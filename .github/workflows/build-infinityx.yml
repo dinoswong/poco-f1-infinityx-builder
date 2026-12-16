@@ -42,67 +42,12 @@ jobs:
       - name: Checkout builder repo
         uses: actions/checkout@v4
 
-      - name: Maximize disk space & select build root
-        run: |
-          set -euo pipefail
-          sudo rm -rf \
-            /usr/share/dotnet \
-            /usr/local/lib/android \
-            /opt/ghc \
-            /opt/hostedtoolcache/CodeQL \
-            /usr/local/share/boost \
-            /usr/share/swift \
-            /usr/local/.ghcup
-          sudo docker image prune --all --force || true
-          sudo apt-get clean
-          df -h
-
-          # Pick partition with most free space (prefer /mnt if larger)
-          ROOT_AVAIL=$(df -BG --output=avail / | tail -n1 | tr -dc '0-9')
-          MNT_AVAIL=$(df -BG --output=avail /mnt 2>/dev/null | tail -n1 | tr -dc '0-9' || echo 0)
-          if [ "${MNT_AVAIL:-0}" -gt "${ROOT_AVAIL:-0}" ]; then
-            BUILD_DIR="/mnt/rom"
-          else
-            BUILD_DIR="$HOME/rom"
-          fi
-          sudo mkdir -p "$BUILD_DIR"
-          sudo chown -R "$(id -u):$(id -g)" "$BUILD_DIR"
-          CCACHE_DIR="$(dirname "$BUILD_DIR")/ccache"
-          sudo mkdir -p "$CCACHE_DIR"
-          sudo chown -R "$(id -u):$(id -g)" "$CCACHE_DIR"
-          echo "BUILD_DIR=$BUILD_DIR" >> "$GITHUB_ENV"
-          echo "CCACHE_DIR=$CCACHE_DIR" >> "$GITHUB_ENV"
-          echo "USE_CCACHE=1" >> "$GITHUB_ENV"
-          echo "CCACHE_EXEC=/usr/bin/ccache" >> "$GITHUB_ENV"
-          echo "Selected BUILD_DIR=$BUILD_DIR, CCACHE_DIR=$CCACHE_DIR (root=${ROOT_AVAIL}G, mnt=${MNT_AVAIL}G)"
-
-      - name: Restore ccache across runs
-        uses: actions/cache/restore@v4
-        with:
-          path: ${{ env.CCACHE_DIR }}
-          key: ccache-beryllium-${{ inputs.rom_branch }}-${{ github.run_id }}
-          restore-keys: |
-            ccache-beryllium-${{ inputs.rom_branch }}-
-
-      - name: Configure 24GB Swap (OOM protection)
-        run: |
-          set -euo pipefail
-          sudo swapoff -a || true
-          SWAP_PATH="/mnt/swapfile"
-          [ -d /mnt ] || SWAP_PATH="/swapfile"
-          sudo fallocate -l 24G "$SWAP_PATH"
-          sudo chmod 600 "$SWAP_PATH"
-          sudo mkswap "$SWAP_PATH"
-          sudo swapon "$SWAP_PATH"
-          sudo sysctl -w vm.swappiness=10
-          free -h
-
       - name: Install Android build dependencies
         run: |
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            bc bison build-essential ccache curl flex g++-multilib gcc-multilib \
+            bc bison btrfs-progs build-essential ccache curl flex g++-multilib gcc-multilib \
             git git-lfs gnupg gperf imagemagick lib32readline-dev lib32z1-dev \
             libelf-dev liblz4-tool libncurses-dev libsdl1.2-dev libssl-dev \
             libxml2 libxml2-utils lzop pngcrush python3 python3-mako rsync \
@@ -115,6 +60,103 @@ jobs:
           git config --global user.name "dinoswong"
           git config --global user.email "dinosw@gmail.com"
           git config --global color.ui false
+
+      - name: Free disk space, setup swap & unified Zstd Btrfs pool (/build)
+        run: |
+          set -euo pipefail
+          echo "=== BEFORE CLEANUP ==="
+          df -h
+
+          sudo swapoff -a || true
+          sudo rm -f /mnt/swapfile /swapfile || true
+          sudo docker system prune --all --volumes --force || true
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /usr/local/lib/android \
+            /opt/ghc \
+            /opt/hostedtoolcache/CodeQL \
+            /opt/hostedtoolcache/Ruby \
+            /opt/hostedtoolcache/go \
+            /opt/hostedtoolcache/PyPy \
+            /opt/hostedtoolcache/node \
+            /opt/microsoft \
+            /usr/local/share/boost \
+            /usr/local/share/powershell \
+            /usr/local/share/chromium \
+            /usr/local/lib/node_modules \
+            /usr/share/swift \
+            /usr/local/.ghcup \
+            /usr/local/julia* \
+            /usr/lib/jvm/temurin-8-* \
+            /usr/lib/jvm/temurin-11-* \
+            /usr/lib/jvm/temurin-17-*
+          sudo apt-get clean
+          sudo rm -rf /var/lib/apt/lists/*
+
+          # Setup 16GB swap (prefer zero-disk zram if kernel supports it, else /mnt/swapfile)
+          if sudo modprobe zram 2>/dev/null && [ -b /dev/zram0 ]; then
+            echo zstd | sudo tee /sys/block/zram0/comp_algorithm >/dev/null || true
+            echo 16G | sudo tee /sys/block/zram0/disksize >/dev/null
+            sudo mkswap /dev/zram0
+            sudo swapon -p 100 /dev/zram0
+            sudo sysctl -w vm.swappiness=60
+            echo "Enabled 16GB ZRAM swap (0 disk used)"
+          else
+            SWAP_PATH="/mnt/swapfile"
+            [ -d /mnt ] || SWAP_PATH="/swapfile"
+            sudo fallocate -l 16G "$SWAP_PATH"
+            sudo chmod 600 "$SWAP_PATH"
+            sudo mkswap "$SWAP_PATH"
+            sudo swapon "$SWAP_PATH"
+            sudo sysctl -w vm.swappiness=10
+            echo "Enabled 16GB disk swap at $SWAP_PATH"
+          fi
+          free -h
+
+          echo "=== AFTER CLEANUP ==="
+          df -h
+
+          # Combine free space from / and /mnt into ONE Zstd-compressed Btrfs pool (~2.5x effective capacity)
+          ROOT_DEV=$(df --output=source / | tail -n1)
+          MNT_DEV=$(df --output=source /mnt 2>/dev/null | tail -n1 || echo "$ROOT_DEV")
+          ROOT_AVAIL=$(df -BG --output=avail / | tail -n1 | tr -dc '0-9')
+          MNT_AVAIL=$(df -BG --output=avail /mnt 2>/dev/null | tail -n1 | tr -dc '0-9' || echo 0)
+
+          LOOPS=()
+          # Reserve 5GB on / so OS & GitHub runner logs never run out of space
+          ROOT_LOOP_GB=$(( ROOT_AVAIL - 5 ))
+          if [ "$ROOT_LOOP_GB" -ge 10 ]; then
+            sudo fallocate -l "${ROOT_LOOP_GB}G" /root_pool.img
+            LOOPS+=("$(sudo losetup -f --show /root_pool.img)")
+          fi
+          # If /mnt is a separate mount, add its free space (reserving 2GB headroom)
+          if [ "$MNT_DEV" != "$ROOT_DEV" ] && [ "$MNT_AVAIL" -ge 12 ]; then
+            MNT_LOOP_GB=$(( MNT_AVAIL - 2 ))
+            sudo fallocate -l "${MNT_LOOP_GB}G" /mnt/mnt_pool.img
+            LOOPS+=("$(sudo losetup -f --show /mnt/mnt_pool.img)")
+          fi
+
+          echo "Creating Btrfs single pool across: ${LOOPS[*]} (root=${ROOT_LOOP_GB}G, mnt=${MNT_LOOP_GB:-0}G)"
+          sudo mkfs.btrfs -f -d single -m single "${LOOPS[@]}"
+          sudo mkdir -p /build
+          sudo mount -o compress-force=zstd:3,noatime,discard=async,space_cache=v2 "${LOOPS[0]}" /build
+          sudo mkdir -p /build/rom /build/ccache /build/tmp
+          sudo chown -R "$(id -u):$(id -g)" /build
+
+          echo "BUILD_DIR=/build/rom" >> "$GITHUB_ENV"
+          echo "CCACHE_DIR=/build/ccache" >> "$GITHUB_ENV"
+          echo "TMPDIR=/build/tmp" >> "$GITHUB_ENV"
+          echo "USE_CCACHE=1" >> "$GITHUB_ENV"
+          echo "CCACHE_EXEC=/usr/bin/ccache" >> "$GITHUB_ENV"
+          df -h / /mnt /build
+
+      - name: Restore ccache across runs
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ccache-beryllium-${{ inputs.rom_branch }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-beryllium-${{ inputs.rom_branch }}-
 
       - name: Initialize & shallow sync Infinity-X + beryllium trees
         run: |
@@ -131,7 +173,8 @@ jobs:
             echo "Pruning .repo to reclaim disk space..."
             rm -rf .repo
           fi
-          df -h "$BUILD_DIR"
+          df -h / /mnt /build
+          sudo btrfs filesystem usage -h /build || true
 
       - name: Rebrand beryllium device tree for Project Infinity-X
         run: |
