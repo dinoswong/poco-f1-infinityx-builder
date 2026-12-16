@@ -199,6 +199,9 @@ jobs:
           sed -i '/^WITH_GAPPS/d' "$DT/infinity_beryllium.mk"
           echo "WITH_GAPPS := ${{ inputs.with_gapps }}" >> "$DT/infinity_beryllium.mk"
 
+          # Ensure hardware/qcom-caf/sdm845 Soong namespace linkfile exists (dropped in LineageOS 24 / Infinity-X 17)
+          ln -sf ../common/os_pickup_qssi.bp "$BUILD_DIR/hardware/qcom-caf/sdm845/Android.bp"
+
           echo "=== AndroidProducts.mk ==="
           cat "$DT/AndroidProducts.mk"
           echo "=== infinity_beryllium.mk ==="
