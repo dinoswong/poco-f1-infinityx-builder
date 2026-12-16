@@ -197,6 +197,13 @@ jobs:
             echo "Patched libwfdservice Android.bp + ELF DT_NEEDED from audio.common.types V4 -> V5"
           fi
 
+          # Limit soong_build Go heap inside 16GB runner RAM (env -i strips GOGC/GOMEMLIMIT so patch main.go directly)
+          SOONG_MAIN="$BUILD_DIR/build/soong/cmd/soong_build/main.go"
+          if [ -f "$SOONG_MAIN" ] && ! grep -q 'SetMemoryLimit' "$SOONG_MAIN"; then
+            python3 -c 'import sys; p=sys.argv[1]; s=open(p).read(); assert "\"runtime\"\n" in s and "func main() {\n" in s; s=s.replace("\"runtime\"\n","\"runtime\"\n\t\"runtime/debug\"\n",1).replace("func main() {\n","func main() {\n\tdebug.SetGCPercent(20)\n\tdebug.SetMemoryLimit(12 << 30)\n",1); open(p,"w").write(s)' "$SOONG_MAIN"
+            echo "Patched soong_build/main.go with SetGCPercent(20) + SetMemoryLimit(12GiB)"
+          fi
+
           echo "=== AndroidProducts.mk ==="
           cat "$DT/AndroidProducts.mk"
           echo "=== infinity_beryllium.mk ==="
