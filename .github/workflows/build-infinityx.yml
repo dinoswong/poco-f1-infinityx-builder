@@ -93,26 +93,17 @@ jobs:
           sudo apt-get clean
           sudo rm -rf /var/lib/apt/lists/*
 
-          # Setup 16GB swap (prefer zero-disk zram if kernel supports it, else /mnt/swapfile)
-          if sudo modprobe zram 2>/dev/null && [ -b /dev/zram0 ]; then
+          # Setup real 24GB NVMe disk swap (do NOT rely on ZRAM-only: soong_build needs >16GB working set and ZRAM competes for RAM)
+          if [ -b /dev/zram0 ]; then
             sudo swapoff /dev/zram0 2>/dev/null || true
             echo 1 | sudo tee /sys/block/zram0/reset >/dev/null || true
-            echo zstd | sudo tee /sys/block/zram0/comp_algorithm >/dev/null || true
-            echo 16G | sudo tee /sys/block/zram0/disksize >/dev/null
-            sudo mkswap /dev/zram0
-            sudo swapon -p 100 /dev/zram0
-            sudo sysctl -w vm.swappiness=60
-            echo "Enabled 16GB ZRAM swap (0 disk used)"
-          else
-            SWAP_PATH="/mnt/swapfile"
-            [ -d /mnt ] || SWAP_PATH="/swapfile"
-            sudo fallocate -l 16G "$SWAP_PATH"
-            sudo chmod 600 "$SWAP_PATH"
-            sudo mkswap "$SWAP_PATH"
-            sudo swapon "$SWAP_PATH"
-            sudo sysctl -w vm.swappiness=10
-            echo "Enabled 16GB disk swap at $SWAP_PATH"
           fi
+          sudo fallocate -l 24G /swapfile
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile
+          sudo sysctl -w vm.swappiness=20
+          echo "Enabled 24GB NVMe disk swap at /swapfile (ZRAM disabled to prevent RAM-on-RAM thrash)"
           free -h
 
           echo "=== AFTER CLEANUP ==="
@@ -243,6 +234,8 @@ jobs:
           ccache -s
 
           export _JAVA_OPTIONS="-Xmx4g"
+          export GOGC=40
+          export GOMEMLIMIT=12GiB
           export ALLOW_MISSING_DEPENDENCIES=true
           export BUILD_USERNAME="dinoswong"
           export BUILD_HOSTNAME="github-actions"
