@@ -67,8 +67,22 @@ jobs:
           fi
           sudo mkdir -p "$BUILD_DIR"
           sudo chown -R "$(id -u):$(id -g)" "$BUILD_DIR"
+          CCACHE_DIR="$(dirname "$BUILD_DIR")/ccache"
+          sudo mkdir -p "$CCACHE_DIR"
+          sudo chown -R "$(id -u):$(id -g)" "$CCACHE_DIR"
           echo "BUILD_DIR=$BUILD_DIR" >> "$GITHUB_ENV"
-          echo "Selected BUILD_DIR=$BUILD_DIR (root=${ROOT_AVAIL}G, mnt=${MNT_AVAIL}G)"
+          echo "CCACHE_DIR=$CCACHE_DIR" >> "$GITHUB_ENV"
+          echo "USE_CCACHE=1" >> "$GITHUB_ENV"
+          echo "CCACHE_EXEC=/usr/bin/ccache" >> "$GITHUB_ENV"
+          echo "Selected BUILD_DIR=$BUILD_DIR, CCACHE_DIR=$CCACHE_DIR (root=${ROOT_AVAIL}G, mnt=${MNT_AVAIL}G)"
+
+      - name: Restore ccache across runs
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ccache-beryllium-${{ inputs.rom_branch }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-beryllium-${{ inputs.rom_branch }}-
 
       - name: Configure 24GB Swap (OOM protection)
         run: |
@@ -159,10 +173,17 @@ jobs:
             echo "WARNING: SIGNING_KEYS_TAR_B64 secret not set; build will use default/test keys."
           fi
 
-      - name: Build ROM
+      - name: Configure ccache & build ROM
         run: |
           set -euo pipefail
           cd "$BUILD_DIR"
+          ccache -M 6G
+          ccache -o compression=true
+          ccache -o compression_level=6
+          ccache -o sloppiness=time_macros
+          ccache -z
+          ccache -s
+
           export _JAVA_OPTIONS="-Xmx4g"
           export ALLOW_MISSING_DEPENDENCIES=true
           export BUILD_USERNAME="dinoswong"
@@ -171,7 +192,25 @@ jobs:
           source build/envsetup.sh
           lunch "infinity_beryllium-${{ inputs.build_type }}"
           set -u
-          m bacon -j"${{ inputs.jobs }}"
+
+          # Soft timeout at 290m (4h50m) so GitHub's 360m hard kill never interrupts ccache save
+          set +e
+          timeout --signal=TERM --kill-after=60 290m m bacon -j"${{ inputs.jobs }}"
+          rc=$?
+          set -e
+          ccache -s
+          if [ "$rc" -eq 124 ]; then
+            echo "::warning::Reached 290m soft timeout; ccache will now be saved. Re-run workflow to resume and finish."
+            exit 124
+          fi
+          exit "$rc"
+
+      - name: Save ccache (always, including on failure or soft timeout)
+        if: always() && env.CCACHE_DIR != ''
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ccache-beryllium-${{ inputs.rom_branch }}-${{ github.run_id }}
 
       - name: Export signing cert fingerprints & collect artifacts
         run: |

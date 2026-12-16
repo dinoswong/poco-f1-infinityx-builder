@@ -26,4 +26,5 @@ Go to **Actions → Build Infinity-X (POCO F1 beryllium) → Run workflow** and 
 ## Notes on Standard GitHub Runner Disk & RAM Limits
 - Free GitHub runners provide **4 vCPU / 16 GB RAM** and limited root disk space (expanded to ~65–75 GB after cleanup, plus `/mnt` ephemeral SSD).
 - The workflow allocates a 24 GB swapfile, caps `_JAVA_OPTIONS="-Xmx4g"`, runs shallow `--depth=1` sync, and prunes `.repo` git objects if free space gets tight before `m bacon`.
+- **Persistent `ccache`**: Enabled with a `6G` compressed cap (fits within GitHub's 10 GB repo cache limit) via `actions/cache/restore@v4` + `if: always()` `actions/cache/save@v4`. `m bacon` runs under a `290m` soft timeout so even if a cold build approaches the 6-hour limit or hits a mid-build error, compiled objects are still saved for the next retry.
 - Build outputs (`Project_Infinity-X-*.zip`, `boot.img`, and `build-certs.txt`) are uploaded to **GitHub Releases** automatically using the built-in `GITHUB_TOKEN`.
