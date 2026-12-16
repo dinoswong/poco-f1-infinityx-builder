@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<manifest>
+  <remote name="pocof1"
+          fetch="https://github.com/PocoF1-Resources"
+          clone-depth="1" />
+
+  <!-- Device Trees (Retrofit Dynamic Partitions + /metadata fstab) -->
+  <project path="device/xiaomi/beryllium" name="android_device_xiaomi_beryllium" remote="pocof1" revision="16.1" />
+  <project path="device/xiaomi/sdm845-common" name="android_device_xiaomi_sdm845-common" remote="pocof1" revision="16.1" />
+
+  <!-- Vendor Blobs -->
+  <project path="vendor/xiaomi/beryllium" name="proprietary_vendor_xiaomi_beryllium" remote="pocof1" revision="16.1" />
+  <project path="vendor/xiaomi/sdm845-common" name="proprietary_vendor_xiaomi_sdm845-common" remote="pocof1" revision="16.1" />
+
+  <!-- Kernel (4.19 Android 17 branch) -->
+  <project path="kernel/xiaomi/sdm845" name="android_kernel_xiaomi_sdm845_419" remote="pocof1" revision="17.0" />
+
+  <!-- Hardware -->
+  <project path="hardware/xiaomi" name="hardware_xiaomi" remote="pocof1" revision="17.0" />
+</manifest>
