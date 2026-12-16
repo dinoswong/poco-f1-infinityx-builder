@@ -159,19 +159,25 @@ jobs:
           echo "=== infinity_beryllium.mk ==="
           cat "$DT/infinity_beryllium.mk"
 
-      - name: Inject private signing keys (if configured)
+      - name: Clone private signing keys (read-only Deploy Key)
         env:
-          SIGNING_KEYS_TAR_B64: ${{ secrets.SIGNING_KEYS_TAR_B64 }}
+          SIGNING_KEYS_DEPLOY_KEY: ${{ secrets.SIGNING_KEYS_DEPLOY_KEY }}
         run: |
           set -euo pipefail
-          if [ -n "${SIGNING_KEYS_TAR_B64:-}" ]; then
-            mkdir -p "$BUILD_DIR/vendor/infinity-priv/keys"
-            printf '%s' "$SIGNING_KEYS_TAR_B64" | base64 -d | tar -xzf - -C "$BUILD_DIR/vendor/infinity-priv/keys"
-            echo "Private signing keys injected into vendor/infinity-priv/keys"
-            ls -la "$BUILD_DIR/vendor/infinity-priv/keys" | head -n 20
-          else
-            echo "WARNING: SIGNING_KEYS_TAR_B64 secret not set; build will use default/test keys."
+          if [ -z "${SIGNING_KEYS_DEPLOY_KEY:-}" ]; then
+            echo "::error::SIGNING_KEYS_DEPLOY_KEY secret is not configured!"
+            exit 1
           fi
+          TMP_KEY="$(mktemp)"
+          trap 'rm -f "$TMP_KEY"' EXIT
+          chmod 600 "$TMP_KEY"
+          printf '%s\n' "$SIGNING_KEYS_DEPLOY_KEY" > "$TMP_KEY"
+          rm -rf "$BUILD_DIR/vendor/infinity-priv/keys"
+          mkdir -p "$BUILD_DIR/vendor/infinity-priv"
+          GIT_SSH_COMMAND="ssh -i $TMP_KEY -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new" \
+            git clone --depth=1 git@github.com:dinoswong/poco-f1-signing-keys.git "$BUILD_DIR/vendor/infinity-priv/keys"
+          rm -rf "$BUILD_DIR/vendor/infinity-priv/keys/.git"
+          echo "Private signing keys cloned: $(ls -1 "$BUILD_DIR/vendor/infinity-priv/keys"/*.pk8 | wc -l) .pk8 files"
 
       - name: Configure ccache & build ROM
         run: |
