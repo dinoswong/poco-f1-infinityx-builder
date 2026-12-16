@@ -95,6 +95,8 @@ jobs:
 
           # Setup 16GB swap (prefer zero-disk zram if kernel supports it, else /mnt/swapfile)
           if sudo modprobe zram 2>/dev/null && [ -b /dev/zram0 ]; then
+            sudo swapoff /dev/zram0 2>/dev/null || true
+            echo 1 | sudo tee /sys/block/zram0/reset >/dev/null || true
             echo zstd | sudo tee /sys/block/zram0/comp_algorithm >/dev/null || true
             echo 16G | sudo tee /sys/block/zram0/disksize >/dev/null
             sudo mkswap /dev/zram0
