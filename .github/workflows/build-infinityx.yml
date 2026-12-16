@@ -178,29 +178,24 @@ jobs:
           df -h / /mnt /build
           sudo btrfs filesystem usage -h /build || true
 
-      - name: Rebrand beryllium device tree for Project Infinity-X
+      - name: Configure beryllium product flags for Project Infinity-X
         run: |
           set -euo pipefail
           DT="$BUILD_DIR/device/xiaomi/beryllium"
-          # Remove vendorsetup.sh so envsetup.sh does not overwrite our local_manifest clones
+          # Remove vendorsetup.sh if present so envsetup.sh does not clobber local_manifest clones
           rm -f "$DT/vendorsetup.sh"
 
-          # Generate infinity_beryllium.mk from lineage_beryllium.mk if needed
+          # Generate infinity_beryllium.mk from lineage_beryllium.mk only if not already present
           if [ -f "$DT/lineage_beryllium.mk" ] && [ ! -f "$DT/infinity_beryllium.mk" ]; then
             cp "$DT/lineage_beryllium.mk" "$DT/infinity_beryllium.mk"
+            sed -i 's|vendor/lineage/config/common_full_phone.mk|vendor/infinity/config/common_full_phone.mk|g' "$DT/infinity_beryllium.mk"
+            sed -i 's|PRODUCT_NAME := lineage_beryllium|PRODUCT_NAME := infinity_beryllium|g' "$DT/infinity_beryllium.mk"
+            sed -i 's|lineage_beryllium.mk|infinity_beryllium.mk|g' "$DT/AndroidProducts.mk"
           fi
-          sed -i 's|vendor/lineage/config/common_full_phone.mk|vendor/infinity/config/common_full_phone.mk|g' "$DT/infinity_beryllium.mk"
-          sed -i 's|PRODUCT_NAME := lineage_beryllium|PRODUCT_NAME := infinity_beryllium|g' "$DT/infinity_beryllium.mk"
-          sed -i 's|lineage_beryllium.mk|infinity_beryllium.mk|g' "$DT/AndroidProducts.mk"
 
-          # Ensure Infinity-X GApps & maintainer flags are set cleanly
-          grep -q '^INFINITY_BUILD_TYPE' "$DT/infinity_beryllium.mk" || echo 'INFINITY_BUILD_TYPE := UNOFFICIAL' >> "$DT/infinity_beryllium.mk"
-          grep -q '^INFINITY_MAINTAINER' "$DT/infinity_beryllium.mk" || echo 'INFINITY_MAINTAINER := dinoswong' >> "$DT/infinity_beryllium.mk"
-          sed -i '/^WITH_GAPPS/d' "$DT/infinity_beryllium.mk"
-          echo "WITH_GAPPS := ${{ inputs.with_gapps }}" >> "$DT/infinity_beryllium.mk"
-
-          # Ensure hardware/qcom-caf/sdm845 Soong namespace linkfile exists (dropped in LineageOS 24 / Infinity-X 17)
-          ln -sf ../common/os_pickup_qssi.bp "$BUILD_DIR/hardware/qcom-caf/sdm845/Android.bp"
+          # Set Infinity-X maintainer, build type & GApps flags cleanly
+          sed -i '/^INFINITY_BUILD_TYPE/d; /^INFINITY_MAINTAINER/d; /^WITH_GAPPS/d' "$DT/infinity_beryllium.mk"
+          printf '\nINFINITY_BUILD_TYPE := UNOFFICIAL\nINFINITY_MAINTAINER := dinoswong\nWITH_GAPPS := %s\n' "${{ inputs.with_gapps }}" >> "$DT/infinity_beryllium.mk"
 
           echo "=== AndroidProducts.mk ==="
           cat "$DT/AndroidProducts.mk"
