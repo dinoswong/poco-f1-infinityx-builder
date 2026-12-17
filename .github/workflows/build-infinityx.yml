@@ -408,14 +408,20 @@ jobs:
             exit 0
           fi
 
-          # Phase 2: Shrink raw /swapfile 36G -> 16G to maximize cow-root headroom for sparse /build/out
-          echo "=== Phase 2: Shrinking /swapfile 36G -> 16G to reclaim disk for out/ ==="
-          sudo swapoff /swapfile
-          sudo rm -f /swapfile
-          sudo fallocate -l 16G /swapfile
-          sudo chmod 600 /swapfile
-          sudo mkswap /swapfile
-          sudo swapon /swapfile
+          # Phase 2 swap sizing for -j4 safety (Run #9 hit 11.4GiB swap at -j2):
+          # - TierSQLFS offload mode: source is off-disk -> keep full 36G /swapfile (zero shrink overhead)
+          # - Plain repo sync mode: shrink 36G -> 24G for -j4 headroom while preserving ~52G for out/
+          if [ -n "${{ inputs.source_snapshot_tag }}" ]; then
+            echo "=== Phase 2 (TierSQLFS offload): Keeping full 36G /swapfile for -j${{ inputs.jobs }} ==="
+          else
+            echo "=== Phase 2 (local source): Shrinking /swapfile 36G -> 24G for -j${{ inputs.jobs }} ==="
+            sudo swapoff /swapfile
+            sudo rm -f /swapfile
+            sudo fallocate -l 24G /swapfile
+            sudo chmod 600 /swapfile
+            sudo mkswap /swapfile
+            sudo swapon /swapfile
+          fi
           free -h
           df -h / /build
 
