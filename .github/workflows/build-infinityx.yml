@@ -24,6 +24,10 @@ on:
         description: 'Parallel build jobs for Phase 2 m bacon (4 recommended with 7GB free RAM)'
         required: true
         default: '4'
+      ccache_size_gb:
+        description: 'ccache max size in GiB (persisted via GitHub Release 1.8GiB split chunks; bypasses 10GB cache cap)'
+        required: true
+        default: '20'
       prune_repo_after_sync:
         description: 'Delete .repo after sync to maximize free disk space for out/'
         required: true
@@ -182,7 +186,25 @@ jobs:
           df -h / /mnt /build
           free -h
 
-      - name: Restore ccache across runs
+      - name: Restore 20G ccache from GitHub Release (falls back to legacy actions/cache)
+        id: restore_release_ccache
+        run: |
+          set -euo pipefail
+          chmod +x "$GITHUB_WORKSPACE/scripts/ccache-release.sh"
+          if "$GITHUB_WORKSPACE/scripts/ccache-release.sh" restore \
+              "${GITHUB_REPOSITORY}" "ccache-beryllium-a${{ inputs.rom_branch }}" "${CCACHE_DIR}"; then
+            echo "restored=true" >> "$GITHUB_OUTPUT"
+          else
+            rc=$?
+            if [ "$rc" -eq 2 ]; then
+              echo "restored=false" >> "$GITHUB_OUTPUT"
+            else
+              exit "$rc"
+            fi
+          fi
+
+      - name: Fallback restore legacy ccache from actions/cache (one-time Run #9 migration)
+        if: steps.restore_release_ccache.outputs.restored != 'true'
         uses: actions/cache/restore@v4
         with:
           path: ${{ env.CCACHE_DIR }}
@@ -325,7 +347,7 @@ jobs:
           # Remount /build to fast zstd:1 for out/ writes (synced source stays zstd:9!)
           sudo mount -o remount,compress-force=zstd:1 /build
 
-          ccache -M 8G
+          ccache -M "${{ inputs.ccache_size_gb }}G"
           ccache -o compression=true
           ccache -o compression_level=6
           ccache -o compiler_check=content
@@ -412,12 +434,15 @@ jobs:
           fi
           exit "$rc"
 
-      - name: Save ccache (always, including on failure or soft timeout)
+      - name: Save 20G ccache to GitHub Release (always, streaming 1.8GiB chunks)
         if: always() && env.CCACHE_DIR != ''
-        uses: actions/cache/save@v4
-        with:
-          path: ${{ env.CCACHE_DIR }}
-          key: ccache-beryllium-${{ inputs.rom_branch }}-${{ github.run_id }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          chmod +x "$GITHUB_WORKSPACE/scripts/ccache-release.sh"
+          "$GITHUB_WORKSPACE/scripts/ccache-release.sh" save \
+            "${GITHUB_REPOSITORY}" "ccache-beryllium-a${{ inputs.rom_branch }}" "${CCACHE_DIR}"
 
       - name: Export signing cert fingerprints & collect artifacts
         if: inputs.build_target == 'bacon'
