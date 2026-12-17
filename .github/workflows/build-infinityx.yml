@@ -226,6 +226,7 @@ jobs:
       - name: Mount TierSQLFS RO source snapshot (skips repo sync)
         if: inputs.source_snapshot_tag != ''
         env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPO: ${{ inputs.source_snapshot_repo }}
           SNAPSHOT_TAG: ${{ inputs.source_snapshot_tag }}
           MOUNT_DIR: /build/rom
@@ -526,6 +527,20 @@ jobs:
             exit 124
           fi
           exit "$rc"
+
+      - name: Dump TierSQLFS & http-blobd diagnostics on failure
+        if: failure() && inputs.source_snapshot_tag != ''
+        run: |
+          echo "=== TierSQLFS / http-blobd /stats ==="
+          curl -sS --max-time 5 http://127.0.0.1:18080/stats || echo "(http-blobd unreachable)"
+          echo ""
+          echo "=== journalctl: tiersqlfs-http-blobd (last 100 lines) ==="
+          sudo journalctl -u tiersqlfs-http-blobd -n 100 --no-pager || true
+          echo "=== journalctl: tiersqlfs-rom-src (last 100 lines) ==="
+          sudo journalctl -u tiersqlfs-rom-src -n 100 --no-pager || true
+          echo "=== Disk & Memory Snapshot ==="
+          df -h / /build || true
+          free -h || true
 
       - name: Save 20G ccache to GitHub Release (always, streaming 1.8GiB chunks)
         if: always() && inputs.build_target != 'nothing' && env.CCACHE_DIR != ''

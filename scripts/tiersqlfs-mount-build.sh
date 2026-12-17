@@ -33,7 +33,7 @@ TOOLS_DIR="${TOOLS_DIR:-/usr/local/bin}"
 LISTEN_PORT="${LISTEN_PORT:-18080}"
 PRELOAD_LIMIT="${PRELOAD_LIMIT:-0}"
 HTTP_CACHE_MAX_MB="${HTTP_CACHE_MAX_MB:-16384}"
-T3_CACHE_MAX_MB="${T3_CACHE_MAX_MB:-4096}"
+T3_CACHE_MAX_MB="${T3_CACHE_MAX_MB:-24576}"
 
 BASE_URL="https://github.com/${GITHUB_REPO}/releases/download/${SNAPSHOT_TAG}"
 
@@ -90,10 +90,29 @@ BLOBD_CMD=(
   --threads 16
 )
 
+USE_TOKEN=0
+if [ -n "${GITHUB_TOKEN:-}" ]; then
+  PROBE_CODE="$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer ${GITHUB_TOKEN}" "$BASE_URL/manifest.json" || echo 000)"
+  if [ "$PROBE_CODE" = "200" ] || [ "$PROBE_CODE" = "302" ]; then
+    BLOBD_CMD+=(--upstream-token-env GITHUB_TOKEN)
+    USE_TOKEN=1
+    echo "GITHUB_TOKEN probe succeeded (HTTP ${PROBE_CODE}); enabling --upstream-token-env GITHUB_TOKEN"
+  else
+    echo "GITHUB_TOKEN cross-repo probe returned HTTP ${PROBE_CODE}; falling back to anonymous CDN download"
+  fi
+fi
+
 if command -v systemd-run >/dev/null 2>&1 && systemctl is-system-running >/dev/null 2>&1; then
-  sudo systemd-run --unit=tiersqlfs-http-blobd \
-    -p MemoryHigh=512M -p MemoryMax=1G -p OOMScoreAdjust=-500 \
-    "${BLOBD_CMD[@]}"
+  if [ "$USE_TOKEN" -eq 1 ]; then
+    sudo --preserve-env=GITHUB_TOKEN systemd-run --unit=tiersqlfs-http-blobd \
+      -E GITHUB_TOKEN \
+      -p MemoryHigh=512M -p MemoryMax=1G -p OOMScoreAdjust=-500 \
+      "${BLOBD_CMD[@]}"
+  else
+    sudo systemd-run --unit=tiersqlfs-http-blobd \
+      -p MemoryHigh=512M -p MemoryMax=1G -p OOMScoreAdjust=-500 \
+      "${BLOBD_CMD[@]}"
+  fi
 else
   nohup "${BLOBD_CMD[@]}" > "$META_DIR/http-blobd.log" 2>&1 </dev/null &
   echo $! > "$META_DIR/http-blobd.pid"

@@ -82,7 +82,19 @@ case "$CMD" in
     fi
 
     echo "[phase1-graph] Cache HIT for key=${KEY} in ${REPO}@${TAG}; downloading chunk(s)..."
-    gh release download "$TAG" -R "$REPO" -p "${PREFIX}.tar.zst.part-*" -D "$WORK"
+    dl_ok=0
+    for attempt in 1 2 3; do
+      if gh release download "$TAG" -R "$REPO" -p "${PREFIX}.tar.zst.part-*" -D "$WORK" --clobber; then
+        dl_ok=1
+        break
+      fi
+      echo "[phase1-graph] Download failed (attempt $attempt/3); retrying in $((attempt * 5))s..."
+      sleep $((attempt * 5))
+    done
+    if [ "$dl_ok" -ne 1 ]; then
+      echo "[phase1-graph] ERROR: failed to download graph chunk(s) after 3 attempts" >&2
+      exit 1
+    fi
 
     (cd "$WORK" && sha256sum -c "$MANIFEST")
     mkdir -p "$OUT_DIR"
