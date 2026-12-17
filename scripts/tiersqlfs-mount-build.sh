@@ -57,6 +57,9 @@ cur = db.execute(
     (ts, ts),
 )
 db.commit()
+db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+db.execute("PRAGMA journal_mode=DELETE")
+db.close()
 print(f"Patched {cur.rowcount} zero-timestamp inode(s) in meta.db (ts={ts})")
 PY
 ls -lh "$META_DIR/meta.db" "$META_DIR/manifest.json"

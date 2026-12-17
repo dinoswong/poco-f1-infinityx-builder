@@ -51,13 +51,18 @@ on:
         required: false
         default: 'tiersqlfs-tools-v1'
       build_target:
-        description: 'Build target (bacon = full ROM after m nothing; nothing = Soong test only)'
+        description: 'Build target (bacon = full ROM after m nothing; nothing = Soong warmup/verify only)'
         required: true
         default: 'bacon'
         type: choice
         options:
           - bacon
           - nothing
+      enforce_no_reanalysis:
+        description: 'Fail fast if Phase 1 cached graph triggers Soong reanalysis (use for 5-min cache-hit verification)'
+        required: true
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -192,6 +197,7 @@ jobs:
           free -h
 
       - name: Restore 20G ccache from GitHub Release (falls back to legacy actions/cache)
+        if: inputs.build_target != 'nothing'
         id: restore_release_ccache
         run: |
           set -euo pipefail
@@ -209,7 +215,7 @@ jobs:
           fi
 
       - name: Fallback restore legacy ccache from actions/cache (one-time Run #9 migration)
-        if: steps.restore_release_ccache.outputs.restored != 'true'
+        if: inputs.build_target != 'nothing' && steps.restore_release_ccache.outputs.restored != 'true'
         uses: actions/cache/restore@v4
         with:
           path: ${{ env.CCACHE_DIR }}
@@ -360,6 +366,8 @@ jobs:
           echo "Private signing keys cloned: $(ls -1 "$BUILD_DIR/vendor/infinity-priv/keys"/*.pk8 | wc -l) .pk8 files"
 
       - name: Configure ccache & build ROM (two-phase dynamic swap)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           cd "$BUILD_DIR"
@@ -389,6 +397,32 @@ jobs:
           export BUILD_USERNAME="dinoswong"
           export BUILD_HOSTNAME="github-actions"
 
+          # Phase 1 Soong/Kati graph cache (RO TierSQLFS mode): pin mtimes & restore BEFORE lunch
+          PHASE1_GRAPH_TAG="soong-graph-beryllium-a${{ inputs.rom_branch }}"
+          PHASE1_KEY=""
+          PHASE1_HIT=0
+          if [ -n "${{ inputs.source_snapshot_tag }}" ]; then
+            chmod +x "$GITHUB_WORKSPACE/scripts/phase1-graph-release.sh"
+            "$GITHUB_WORKSPACE/scripts/phase1-graph-release.sh" pin-mtimes /build/patches /build/keys 1760000000
+            PHASE1_KEY="$(
+              SOURCE_SNAPSHOT_REPO="${{ inputs.source_snapshot_repo }}" \
+              SOURCE_SNAPSHOT_TAG="${{ inputs.source_snapshot_tag }}" \
+              ROM_BRANCH="${{ inputs.rom_branch }}" \
+              BUILD_TYPE="${{ inputs.build_type }}" \
+              WITH_GAPPS="${{ inputs.with_gapps }}" \
+              TRIM_ANDROID="${{ inputs.trim_android }}" \
+              "$GITHUB_WORKSPACE/scripts/phase1-graph-release.sh" key /build/patches /build/keys
+            )"
+            echo "=== Phase 1 graph key: ${PHASE1_KEY} (release: ${PHASE1_GRAPH_TAG}) ==="
+            if "$GITHUB_WORKSPACE/scripts/phase1-graph-release.sh" restore \
+                "${GITHUB_REPOSITORY}" "${PHASE1_GRAPH_TAG}" "${PHASE1_KEY}" /build/out; then
+              PHASE1_HIT=1
+            else
+              rc=$?
+              [ "$rc" -eq 2 ] || exit "$rc"
+            fi
+          fi
+
           # Background telemetry logger (every 60s)
           (while true; do
             sleep 60
@@ -401,6 +435,9 @@ jobs:
 
           set +u
           source build/envsetup.sh
+          # vendor/infinity/build/envsetup.sh overrides BUILD_USERNAME/BUILD_HOSTNAME with random hex; re-pin deterministically
+          export BUILD_USERNAME="dinoswong"
+          export BUILD_HOSTNAME="github-actions"
           lunch "infinity_beryllium-${{ inputs.build_type }}"
           set -u
 
@@ -412,15 +449,37 @@ jobs:
           sudo swapon /swapfile
           free -h
 
-          m nothing -j2
-          echo "=== Phase 1 (m nothing / soong_build) PASSED! ==="
+          if [ "${{ inputs.enforce_no_reanalysis }}" = "true" ] && [ "$PHASE1_HIT" -eq 1 ]; then
+            echo "=== Enforcing SOONG_ENFORCE_NO_REANALYSIS=true against cached Phase 1 graph ==="
+            SOONG_ENFORCE_NO_REANALYSIS=true m nothing -j2
+          else
+            m nothing -j2
+          fi
+          echo "=== Phase 1 (m nothing / soong_build) PASSED! (cache_hit=${PHASE1_HIT}) ==="
+          if [ -f "$BUILD_DIR/out/soong/soong.environment.used.build" ]; then
+            echo "=== soong.environment.used.build ==="
+            cat "$BUILD_DIR/out/soong/soong.environment.used.build"
+            echo ""
+          fi
           free -h
           sudo btrfs filesystem usage -h /build || true
 
           if [ "${{ inputs.build_target }}" = "nothing" ]; then
-            echo "build_target=nothing requested; stopping cleanly after Soong verification."
             sudo swapoff /swapfile && sudo rm -f /swapfile
+            if [ -n "$PHASE1_KEY" ] && [ "$PHASE1_HIT" -eq 0 ]; then
+              "$GITHUB_WORKSPACE/scripts/phase1-graph-release.sh" save \
+                "${GITHUB_REPOSITORY}" "${PHASE1_GRAPH_TAG}" "${PHASE1_KEY}" /build/out
+            else
+              echo "[phase1-graph] Skipping upload (cache_hit=${PHASE1_HIT}, key=${PHASE1_KEY:-none})."
+            fi
+            echo "build_target=nothing requested; stopping cleanly after Phase 1."
             exit 0
+          fi
+
+          # On full bacon build with RO offload, also persist newly generated Phase 1 graph on cache miss
+          if [ -n "$PHASE1_KEY" ] && [ "$PHASE1_HIT" -eq 0 ]; then
+            "$GITHUB_WORKSPACE/scripts/phase1-graph-release.sh" save \
+              "${GITHUB_REPOSITORY}" "${PHASE1_GRAPH_TAG}" "${PHASE1_KEY}" /build/out
           fi
 
           # Phase 2 swap sizing for -j4 safety (Run #9 hit 11.4GiB swap at -j2):
@@ -469,7 +528,7 @@ jobs:
           exit "$rc"
 
       - name: Save 20G ccache to GitHub Release (always, streaming 1.8GiB chunks)
-        if: always() && env.CCACHE_DIR != ''
+        if: always() && inputs.build_target != 'nothing' && env.CCACHE_DIR != ''
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
