@@ -20,6 +20,11 @@ on:
         required: true
         default: true
         type: boolean
+      trim_android:
+        description: 'Apply B+C trim (4 locales, drop unused ROM/Pixel AI bloat incl. FaceUnlock/GameSpace/Nfc; keeps Core GMS + Dolby)'
+        required: true
+        default: true
+        type: boolean
       jobs:
         description: 'Parallel build jobs for Phase 2 m bacon (4 recommended with 7GB free RAM)'
         required: true
@@ -308,6 +313,11 @@ jobs:
             echo "Patched soong_build/main.go with SetGCPercent(60) + SetMemoryLimit(36GiB)"
           fi
 
+          if [ "${{ inputs.trim_android }}" = "true" ]; then
+            chmod +x "$GITHUB_WORKSPACE/scripts/trim-android.sh"
+            IS_RO_OFFLOAD="$IS_RO_OFFLOAD" BUILD_DIR="$BUILD_DIR" "$GITHUB_WORKSPACE/scripts/trim-android.sh"
+          fi
+
           echo "=== AndroidProducts.mk ==="
           cat "$DT/AndroidProducts.mk"
           echo "=== infinity_beryllium.mk ==="
@@ -358,6 +368,9 @@ jobs:
           export _JAVA_OPTIONS="-Xmx4g"
           export SOONG_NINJA=ninja
           export ALLOW_MISSING_DEPENDENCIES=true
+          if [ "${{ inputs.trim_android }}" = "true" ]; then
+            export SKIP_ABI_CHECKS=true
+          fi
           export BUILD_USERNAME="dinoswong"
           export BUILD_HOSTNAME="github-actions"
 
