@@ -260,12 +260,24 @@ jobs:
           # On RO TierSQLFS mount, copy target file to local /build/patches and bind-mount over RO path
           bind_writable_file() {
             local rel="$1"
-            if [ "$IS_RO_OFFLOAD" -eq 1 ] && [ -f "$BUILD_DIR/$rel" ]; then
+            if [ "$IS_RO_OFFLOAD" -eq 1 ] && [ -f "$BUILD_DIR/$rel" ] && ! mountpoint -q "$BUILD_DIR/$rel" 2>/dev/null; then
               local dst="/build/patches/$rel"
               mkdir -p "$(dirname "$dst")"
               cp -a "$BUILD_DIR/$rel" "$dst"
+              chmod u+w "$dst"
               sudo mount --bind "$dst" "$BUILD_DIR/$rel"
             fi
+          }
+
+          # In-place sed helper safe on single-file bind-mounts over RO FUSE (avoids temp file + rename in RO parent dir)
+          sed_inplace() {
+            local expr="$1"
+            local target="$2"
+            local tmp
+            tmp="$(mktemp)"
+            sed "$expr" "$target" > "$tmp"
+            cat "$tmp" > "$target"
+            rm -f "$tmp"
           }
 
           DT="$BUILD_DIR/device/xiaomi/beryllium"
@@ -278,29 +290,32 @@ jobs:
           if [ "$IS_RO_OFFLOAD" -eq 1 ]; then
             bind_writable_file "device/xiaomi/beryllium/infinity_beryllium.mk"
             bind_writable_file "device/xiaomi/beryllium/AndroidProducts.mk"
-            sed -i 's|vendor/lineage/config/common_full_phone.mk|vendor/infinity/config/common_full_phone.mk|g' "$DT/infinity_beryllium.mk"
-            sed -i 's|PRODUCT_NAME := lineage_beryllium|PRODUCT_NAME := infinity_beryllium|g' "$DT/infinity_beryllium.mk"
-            sed -i 's|lineage_beryllium.mk|infinity_beryllium.mk|g' "$DT/AndroidProducts.mk"
+            sed_inplace 's|vendor/lineage/config/common_full_phone.mk|vendor/infinity/config/common_full_phone.mk|g' "$DT/infinity_beryllium.mk"
+            sed_inplace 's|PRODUCT_NAME := lineage_beryllium|PRODUCT_NAME := infinity_beryllium|g' "$DT/infinity_beryllium.mk"
+            sed_inplace 's|lineage_beryllium.mk|infinity_beryllium.mk|g' "$DT/AndroidProducts.mk"
           elif [ -f "$DT/lineage_beryllium.mk" ] && [ ! -f "$DT/infinity_beryllium.mk" ]; then
             cp "$DT/lineage_beryllium.mk" "$DT/infinity_beryllium.mk"
-            sed -i 's|vendor/lineage/config/common_full_phone.mk|vendor/infinity/config/common_full_phone.mk|g' "$DT/infinity_beryllium.mk"
-            sed -i 's|PRODUCT_NAME := lineage_beryllium|PRODUCT_NAME := infinity_beryllium|g' "$DT/infinity_beryllium.mk"
-            sed -i 's|lineage_beryllium.mk|infinity_beryllium.mk|g' "$DT/AndroidProducts.mk"
+            sed_inplace 's|vendor/lineage/config/common_full_phone.mk|vendor/infinity/config/common_full_phone.mk|g' "$DT/infinity_beryllium.mk"
+            sed_inplace 's|PRODUCT_NAME := lineage_beryllium|PRODUCT_NAME := infinity_beryllium|g' "$DT/infinity_beryllium.mk"
+            sed_inplace 's|lineage_beryllium.mk|infinity_beryllium.mk|g' "$DT/AndroidProducts.mk"
           fi
 
           # Set Infinity-X maintainer, build type & GApps flags cleanly
-          sed -i '/^INFINITY_BUILD_TYPE/d; /^INFINITY_MAINTAINER/d; /^WITH_GAPPS/d' "$DT/infinity_beryllium.mk"
+          sed_inplace '/^INFINITY_BUILD_TYPE/d; /^INFINITY_MAINTAINER/d; /^WITH_GAPPS/d' "$DT/infinity_beryllium.mk"
           printf '\nINFINITY_BUILD_TYPE := UNOFFICIAL\nINFINITY_MAINTAINER := dinoswong\nWITH_GAPPS := %s\n' "${{ inputs.with_gapps }}" >> "$DT/infinity_beryllium.mk"
 
           # Patch Android 17 AIDL V4->V5 conflict in prebuilt libwfdservice (audio.common.types)
           VBP="$BUILD_DIR/vendor/xiaomi/sdm845-common/Android.bp"
           if [ -f "$VBP" ] && grep -q 'android.media.audio.common.types-V4-cpp' "$VBP"; then
             bind_writable_file "vendor/xiaomi/sdm845-common/Android.bp"
-            sed -i 's/android\.media\.audio\.common\.types-V4-cpp/android.media.audio.common.types-V5-cpp/g' "$VBP"
+            sed_inplace 's/android\.media\.audio\.common\.types-V4-cpp/android.media.audio.common.types-V5-cpp/g' "$VBP"
             while IFS= read -r so_path; do
               rel_so="${so_path#"$BUILD_DIR/"}"
               bind_writable_file "$rel_so"
-              patchelf --replace-needed android.media.audio.common.types-V4-cpp.so android.media.audio.common.types-V5-cpp.so "$so_path"
+              tmp_so="$(mktemp)"
+              patchelf --output "$tmp_so" --replace-needed android.media.audio.common.types-V4-cpp.so android.media.audio.common.types-V5-cpp.so "$so_path"
+              cat "$tmp_so" > "$so_path"
+              rm -f "$tmp_so"
             done < <(find "$BUILD_DIR/vendor/xiaomi/sdm845-common" -name 'libwfdservice.so')
             echo "Patched libwfdservice Android.bp + ELF DT_NEEDED from audio.common.types V4 -> V5"
           fi

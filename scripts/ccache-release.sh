@@ -72,10 +72,9 @@ case "$MODE" in
       exit 0
     fi
 
-    # Reclaim disk space on / before streaming 1.8 GiB temp chunks
+    # Reclaim disk space on / (/tmp) before streaming 1.8 GiB temp chunks (leave TierSQLFS caches untouched)
     sudo swapoff /swapfile 2>/dev/null || true
     sudo rm -f /swapfile 2>/dev/null || true
-    rm -rf /build/http-cache /build/t3-cache 2>/dev/null || true
 
     # Ensure rolling prerelease exists
     if ! gh release view "$TAG" -R "$REPO" >/dev/null 2>&1; then
@@ -101,13 +100,31 @@ case "$MODE" in
         SHA="$(sha256sum "$TMP_PART" | awk "{print \$1}")"
         echo "$SHA  $PART" >> "$MANIFEST"
         echo "[ccache-release] Uploading $PART ($(du -h "$TMP_PART" | awk "{print \$1}"))..."
-        gh release upload "$TAG" "$TMP_PART" -R "$REPO" --clobber
+        ok=0
+        for attempt in 1 2 3; do
+          if gh release upload "$TAG" "$TMP_PART" -R "$REPO" --clobber; then
+            ok=1
+            break
+          fi
+          echo "[ccache-release] Upload $PART attempt $attempt failed; retrying in $((attempt * 5))s..." >&2
+          sleep $((attempt * 5))
+        done
+        [ "$ok" -eq 1 ] || { echo "[ccache-release] Upload $PART failed after 3 attempts" >&2; exit 1; }
         rm -f "$TMP_PART"
       ' \
       - ccache.tar.part.
 
-    # Upload atomic manifest last so restores only read consistent chunk sets
-    gh release upload "$TAG" "$MANIFEST" -R "$REPO" --clobber
+    # Upload atomic manifest last (with retries) so restores only read consistent chunk sets
+    ok=0
+    for attempt in 1 2 3; do
+      if gh release upload "$TAG" "$MANIFEST" -R "$REPO" --clobber; then
+        ok=1
+        break
+      fi
+      echo "[ccache-release] Manifest upload attempt $attempt failed; retrying in $((attempt * 5))s..." >&2
+      sleep $((attempt * 5))
+    done
+    [ "$ok" -eq 1 ] || { echo "[ccache-release] Manifest upload failed after 3 attempts" >&2; exit 1; }
 
     # Delete stale trailing parts from larger previous runs if any
     mapfile -t KEEP_PARTS < <(awk '{print $2}' "$MANIFEST")
