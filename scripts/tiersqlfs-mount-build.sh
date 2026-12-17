@@ -72,11 +72,14 @@ cold_dir = "$META_DIR/empty-cold"
 [remote_nodes.github]
 enabled = true
 url = "http://127.0.0.1:${LISTEN_PORT}"
+fallback_url = ""
 encrypt = false
 coalesce_bytes = 524288
 local_cache_dir = "$T3_CACHE_DIR"
 local_cache_mb = ${T3_CACHE_MAX_MB}
 timeout_ms = 120000
+breaker_failure_threshold = 6
+breaker_cooldown_ms = 2000
 EOF
 mkdir -p "$META_DIR/empty-cold"
 
