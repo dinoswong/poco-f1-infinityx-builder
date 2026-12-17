@@ -21,14 +21,26 @@ on:
         default: true
         type: boolean
       jobs:
-        description: 'Parallel build jobs (2 recommended for 16GB RAM OOM safety)'
+        description: 'Parallel build jobs for Phase 2 m bacon (4 recommended with 7GB free RAM)'
         required: true
-        default: '2'
+        default: '4'
       prune_repo_after_sync:
         description: 'Delete .repo after sync to maximize free disk space for out/'
         required: true
         default: true
         type: boolean
+      source_snapshot_repo:
+        description: 'Public GitHub repo hosting TierSQLFS snapshot packs & tools (defaults to dinoswong/poco-f1-infinityx-source)'
+        required: false
+        default: 'dinoswong/poco-f1-infinityx-source'
+      source_snapshot_tag:
+        description: 'Optional TierSQLFS Release tag (e.g. src-a17-xxxx) to mount RO instead of repo sync'
+        required: false
+        default: ''
+      tools_tag:
+        description: 'Release tag in source_snapshot_repo containing tiersqlfs-offload-ubuntu2404-x86_64.tar.zst'
+        required: false
+        default: 'tiersqlfs-tools-v1'
       build_target:
         description: 'Build target (bacon = full ROM after m nothing; nothing = Soong test only)'
         required: true
@@ -50,16 +62,27 @@ jobs:
       - name: Checkout builder repo
         uses: actions/checkout@v4
 
+      - name: Record wall-clock job start
+        run: |
+          echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
       - name: Install Android build dependencies
         run: |
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            bc bison btrfs-compsize btrfs-progs build-essential ccache curl flex g++-multilib gcc-multilib \
+            bc bison btrfs-compsize btrfs-progs build-essential ccache curl flex fuse3 g++-multilib gcc-multilib \
             git git-lfs gnupg gperf imagemagick lib32readline-dev lib32z1-dev \
             libelf-dev liblz4-tool libncurses-dev libsdl1.2-dev libssl-dev \
             libxml2 libxml2-utils lzop patchelf pngcrush python3 python3-mako rsync \
-            schedtool squashfs-tools unzip xsltproc zip zlib1g-dev
+            schedtool squashfs-tools unzip xsltproc zip zlib1g-dev zstd
+          if [ -n "${{ inputs.source_snapshot_tag }}" ]; then
+            TOOLS_URL="https://github.com/${{ inputs.source_snapshot_repo }}/releases/download/${{ inputs.tools_tag }}/tiersqlfs-offload-ubuntu2404-x86_64.tar.zst"
+            curl -fsSL "$TOOLS_URL" -o /tmp/tiersqlfs-tools.tar.zst
+            sudo tar --zstd -xf /tmp/tiersqlfs-tools.tar.zst -C /usr/local/bin/
+            sudo chmod 0755 /usr/local/bin/tiersqlfs-http-blobd /usr/local/bin/tiersqlfs-ctl /usr/local/bin/tiersqlfs-mount
+            rm -f /tmp/tiersqlfs-tools.tar.zst
+          fi
           mkdir -p "$HOME/bin"
           curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o "$HOME/bin/repo"
           chmod +x "$HOME/bin/repo"
@@ -125,24 +148,29 @@ jobs:
           MNT_AVAIL=$(df -BG --output=avail /mnt 2>/dev/null | tail -n1 | tr -dc '0-9' || echo 0)
 
           LOOPS=()
-          # Reserve 5GB on / so OS & GitHub runner logs never run out of space
+          # Use a sparse loop image so /swapfile (36G -> 16G directly on /) and /build share cow-root cleanly
           ROOT_LOOP_GB=$(( ROOT_AVAIL - 5 ))
           if [ "$ROOT_LOOP_GB" -ge 10 ]; then
-            sudo fallocate -l "${ROOT_LOOP_GB}G" /root_pool.img
+            sudo truncate -s "${ROOT_LOOP_GB}G" /root_pool.img
             LOOPS+=("$(sudo losetup -f --show /root_pool.img)")
           fi
           if [ "$MNT_DEV" != "$ROOT_DEV" ] && [ "$MNT_AVAIL" -ge 12 ]; then
             MNT_LOOP_GB=$(( MNT_AVAIL - 2 ))
-            sudo fallocate -l "${MNT_LOOP_GB}G" /mnt/mnt_pool.img
+            sudo truncate -s "${MNT_LOOP_GB}G" /mnt/mnt_pool.img
             LOOPS+=("$(sudo losetup -f --show /mnt/mnt_pool.img)")
           fi
 
-          echo "Creating Btrfs single pool across: ${LOOPS[*]} (root=${ROOT_LOOP_GB}G, mnt=${MNT_LOOP_GB:-0}G)"
+          echo "Creating sparse Btrfs single pool across: ${LOOPS[*]} (root=${ROOT_LOOP_GB}G, mnt=${MNT_LOOP_GB:-0}G)"
           sudo mkfs.btrfs -f -d single -m single "${LOOPS[@]}"
           sudo mkdir -p /build
-          # Use high compression (zstd:9) during network-bound repo sync; remount zstd:3 before build
-          sudo mount -o compress-force=zstd:9,noatime,discard=async,space_cache=v2 "${LOOPS[0]}" /build
-          sudo mkdir -p /build/rom /build/ccache /build/tmp
+          # Use zstd:9 only during repo sync; use fast zstd:1 immediately in TierSQLFS offload mode
+          if [ -n "${{ inputs.source_snapshot_tag }}" ]; then
+            MOUNT_COMP="zstd:1"
+          else
+            MOUNT_COMP="zstd:9"
+          fi
+          sudo mount -o "compress-force=${MOUNT_COMP},noatime,discard=async,space_cache=v2" "${LOOPS[0]}" /build
+          sudo mkdir -p /build/rom /build/ccache /build/tmp /build/out /build/patches /build/keys
           sudo chown -R "$(id -u):$(id -g)" /build
 
           echo "BUILD_DIR=/build/rom" >> "$GITHUB_ENV"
@@ -162,7 +190,20 @@ jobs:
           restore-keys: |
             ccache-beryllium-${{ inputs.rom_branch }}-
 
+      - name: Mount TierSQLFS RO source snapshot (skips repo sync)
+        if: inputs.source_snapshot_tag != ''
+        env:
+          GITHUB_REPO: ${{ inputs.source_snapshot_repo }}
+          SNAPSHOT_TAG: ${{ inputs.source_snapshot_tag }}
+          MOUNT_DIR: /build/rom
+          OUT_RW_DIR: /build/out
+          KEYS_RW_DIR: /build/keys
+        run: |
+          chmod +x "$GITHUB_WORKSPACE/scripts/tiersqlfs-mount-build.sh"
+          "$GITHUB_WORKSPACE/scripts/tiersqlfs-mount-build.sh"
+
       - name: Initialize & shallow sync Infinity-X + beryllium trees
+        if: inputs.source_snapshot_tag == ''
         run: |
           set -euo pipefail
           cd "$BUILD_DIR"
@@ -186,12 +227,34 @@ jobs:
       - name: Configure beryllium product flags for Project Infinity-X
         run: |
           set -euo pipefail
+          IS_RO_OFFLOAD=0
+          [ -n "${{ inputs.source_snapshot_tag }}" ] && IS_RO_OFFLOAD=1
+
+          # On RO TierSQLFS mount, copy target file to local /build/patches and bind-mount over RO path
+          bind_writable_file() {
+            local rel="$1"
+            if [ "$IS_RO_OFFLOAD" -eq 1 ] && [ -f "$BUILD_DIR/$rel" ]; then
+              local dst="/build/patches/$rel"
+              mkdir -p "$(dirname "$dst")"
+              cp -a "$BUILD_DIR/$rel" "$dst"
+              sudo mount --bind "$dst" "$BUILD_DIR/$rel"
+            fi
+          }
+
           DT="$BUILD_DIR/device/xiaomi/beryllium"
-          # Remove vendorsetup.sh if present so envsetup.sh does not clobber local_manifest clones
-          rm -f "$DT/vendorsetup.sh"
+          # Remove vendorsetup.sh if present (already pruned in TierSQLFS seed)
+          if [ "$IS_RO_OFFLOAD" -eq 0 ]; then
+            rm -f "$DT/vendorsetup.sh"
+          fi
 
           # Generate infinity_beryllium.mk from lineage_beryllium.mk only if not already present
-          if [ -f "$DT/lineage_beryllium.mk" ] && [ ! -f "$DT/infinity_beryllium.mk" ]; then
+          if [ "$IS_RO_OFFLOAD" -eq 1 ]; then
+            bind_writable_file "device/xiaomi/beryllium/infinity_beryllium.mk"
+            bind_writable_file "device/xiaomi/beryllium/AndroidProducts.mk"
+            sed -i 's|vendor/lineage/config/common_full_phone.mk|vendor/infinity/config/common_full_phone.mk|g' "$DT/infinity_beryllium.mk"
+            sed -i 's|PRODUCT_NAME := lineage_beryllium|PRODUCT_NAME := infinity_beryllium|g' "$DT/infinity_beryllium.mk"
+            sed -i 's|lineage_beryllium.mk|infinity_beryllium.mk|g' "$DT/AndroidProducts.mk"
+          elif [ -f "$DT/lineage_beryllium.mk" ] && [ ! -f "$DT/infinity_beryllium.mk" ]; then
             cp "$DT/lineage_beryllium.mk" "$DT/infinity_beryllium.mk"
             sed -i 's|vendor/lineage/config/common_full_phone.mk|vendor/infinity/config/common_full_phone.mk|g' "$DT/infinity_beryllium.mk"
             sed -i 's|PRODUCT_NAME := lineage_beryllium|PRODUCT_NAME := infinity_beryllium|g' "$DT/infinity_beryllium.mk"
@@ -205,15 +268,20 @@ jobs:
           # Patch Android 17 AIDL V4->V5 conflict in prebuilt libwfdservice (audio.common.types)
           VBP="$BUILD_DIR/vendor/xiaomi/sdm845-common/Android.bp"
           if [ -f "$VBP" ] && grep -q 'android.media.audio.common.types-V4-cpp' "$VBP"; then
+            bind_writable_file "vendor/xiaomi/sdm845-common/Android.bp"
             sed -i 's/android\.media\.audio\.common\.types-V4-cpp/android.media.audio.common.types-V5-cpp/g' "$VBP"
-            find "$BUILD_DIR/vendor/xiaomi/sdm845-common" -name 'libwfdservice.so' -exec \
-              patchelf --replace-needed android.media.audio.common.types-V4-cpp.so android.media.audio.common.types-V5-cpp.so {} \;
+            while IFS= read -r so_path; do
+              rel_so="${so_path#"$BUILD_DIR/"}"
+              bind_writable_file "$rel_so"
+              patchelf --replace-needed android.media.audio.common.types-V4-cpp.so android.media.audio.common.types-V5-cpp.so "$so_path"
+            done < <(find "$BUILD_DIR/vendor/xiaomi/sdm845-common" -name 'libwfdservice.so')
             echo "Patched libwfdservice Android.bp + ELF DT_NEEDED from audio.common.types V4 -> V5"
           fi
 
-          # Set safe Go memory ceiling above Android 17 soong_build live heap (20-25GiB) and below 56GiB RAM+Swap
+          # Set safe Go memory ceiling above Android 17 soong_build live heap (20-25GiB) and below 52GiB RAM+Swap
           SOONG_MAIN="$BUILD_DIR/build/soong/cmd/soong_build/main.go"
           if [ -f "$SOONG_MAIN" ] && ! grep -q 'SetMemoryLimit' "$SOONG_MAIN"; then
+            bind_writable_file "build/soong/cmd/soong_build/main.go"
             python3 -c 'import sys; p=sys.argv[1]; s=open(p).read(); assert "\"runtime\"\n" in s and "func main() {\n" in s; s=s.replace("\"runtime\"\n","\"runtime\"\n\t\"runtime/debug\"\n",1).replace("func main() {\n","func main() {\n\tdebug.SetGCPercent(60)\n\tdebug.SetMemoryLimit(36 << 30)\n",1); open(p,"w").write(s)' "$SOONG_MAIN"
             echo "Patched soong_build/main.go with SetGCPercent(60) + SetMemoryLimit(36GiB)"
           fi
@@ -233,14 +301,15 @@ jobs:
             exit 1
           fi
           TMP_KEY="$(mktemp)"
-          trap 'rm -f "$TMP_KEY"' EXIT
+          TMP_CLONE="$(mktemp -d)"
+          trap 'rm -rf "$TMP_KEY" "$TMP_CLONE"' EXIT
           chmod 600 "$TMP_KEY"
           printf '%s\n' "$SIGNING_KEYS_DEPLOY_KEY" > "$TMP_KEY"
-          rm -rf "$BUILD_DIR/vendor/infinity-priv/keys"
-          mkdir -p "$BUILD_DIR/vendor/infinity-priv"
           GIT_SSH_COMMAND="ssh -i $TMP_KEY -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new" \
-            git clone --depth=1 git@github.com:dinoswong/poco-f1-signing-keys.git "$BUILD_DIR/vendor/infinity-priv/keys"
-          rm -rf "$BUILD_DIR/vendor/infinity-priv/keys/.git"
+            git clone --depth=1 git@github.com:dinoswong/poco-f1-signing-keys.git "$TMP_CLONE"
+          rm -rf "$TMP_CLONE/.git"
+          mkdir -p "$BUILD_DIR/vendor/infinity-priv/keys"
+          rsync -a --delete "$TMP_CLONE/" "$BUILD_DIR/vendor/infinity-priv/keys/"
           echo "Private signing keys cloned: $(ls -1 "$BUILD_DIR/vendor/infinity-priv/keys"/*.pk8 | wc -l) .pk8 files"
 
       - name: Configure ccache & build ROM (two-phase dynamic swap)
@@ -253,10 +322,10 @@ jobs:
             echo -1000 | sudo tee "/proc/$pid/oom_score_adj" >/dev/null 2>&1 || true
           done
 
-          # Remount /build to fast zstd:3 for out/ writes (synced source stays zstd:9!)
-          sudo mount -o remount,compress-force=zstd:3 /build
+          # Remount /build to fast zstd:1 for out/ writes (synced source stays zstd:9!)
+          sudo mount -o remount,compress-force=zstd:1 /build
 
-          ccache -M 4G
+          ccache -M 8G
           ccache -o compression=true
           ccache -o compression_level=6
           ccache -o compiler_check=content
@@ -285,41 +354,60 @@ jobs:
           lunch "infinity_beryllium-${{ inputs.build_type }}"
           set -u
 
-          # Phase 1: 40G dynamic Btrfs swapfile for soong_build (m nothing) -> 56GB RAM+Swap
-          echo "=== Phase 1: Allocating 40G dynamic Btrfs swapfile for m nothing (soong_build) ==="
-          sudo btrfs filesystem mkswapfile --size 40g /build/swapfile
-          sudo swapon /build/swapfile
+          # Phase 1: 36G raw swapfile directly on / (bypasses Btrfs + loop2; Run #9 peak was 28.08G)
+          echo "=== Phase 1: Allocating 36G raw /swapfile for m nothing (soong_build) ==="
+          sudo fallocate -l 36G /swapfile
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile
           free -h
 
-          m nothing -j"${{ inputs.jobs }}"
+          m nothing -j2
           echo "=== Phase 1 (m nothing / soong_build) PASSED! ==="
           free -h
           sudo btrfs filesystem usage -h /build || true
 
           if [ "${{ inputs.build_target }}" = "nothing" ]; then
             echo "build_target=nothing requested; stopping cleanly after Soong verification."
-            sudo swapoff /build/swapfile && sudo rm -f /build/swapfile
+            sudo swapoff /swapfile && sudo rm -f /swapfile
             exit 0
           fi
 
-          # Phase 2: Reclaim 40G swapfile -> shrink to 16G for m bacon (~57GiB raw free for out/)
-          echo "=== Phase 2: Shrinking swapfile 40G -> 16G to reclaim disk for out/ ==="
-          sudo swapoff /build/swapfile
-          sudo rm -f /build/swapfile
-          sudo btrfs filesystem mkswapfile --size 16g /build/swapfile
-          sudo swapon /build/swapfile
+          # Phase 2: Shrink raw /swapfile 36G -> 16G to maximize cow-root headroom for sparse /build/out
+          echo "=== Phase 2: Shrinking /swapfile 36G -> 16G to reclaim disk for out/ ==="
+          sudo swapoff /swapfile
+          sudo rm -f /swapfile
+          sudo fallocate -l 16G /swapfile
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile
           free -h
           df -h / /build
 
-          # Soft timeout at 270m (4h30m) so GitHub's 360m hard kill never interrupts ccache save
+          # Wall-clock 5h15m (18900s) soft timeout from JOB_START_EPOCH -> always reserves 45m for Save ccache
+          NOW_EPOCH=$(date +%s)
+          ELAPSED=$(( NOW_EPOCH - JOB_START_EPOCH ))
+          REMAINING=$(( 18900 - ELAPSED ))
+          if [ "$REMAINING" -lt 300 ]; then
+            echo "::warning::Less than 5m remaining before 5h15m wall-clock cap; skipping m bacon to save ccache."
+            exit 124
+          fi
+          echo "=== Phase 2: Starting m bacon -j${{ inputs.jobs }} (wall-clock budget: ${REMAINING}s) ==="
           set +e
-          timeout --signal=TERM --kill-after=60 270m m bacon -j"${{ inputs.jobs }}"
+          timeout --signal=TERM --kill-after=60 "${REMAINING}s" m bacon -j"${{ inputs.jobs }}"
           rc=$?
           set -e
           ccache -s
           sudo compsize "$BUILD_DIR/out" 2>/dev/null || true
+
+          # Zero-cost GitHub Release CDN Range probe (verifies 206 Partial Content support)
+          if [ -n "${{ inputs.tools_tag }}" ]; then
+            echo "=== CDN Range 206 Probe ==="
+            curl -sS -L -r 0-524287 -I "https://github.com/${{ inputs.source_snapshot_repo }}/releases/download/${{ inputs.tools_tag }}/tiersqlfs-offload-ubuntu2404-x86_64.tar.zst" | grep -iE '^(HTTP/|content-range:|content-length:|accept-ranges:)' || true
+          fi
+
           if [ "$rc" -eq 124 ]; then
-            echo "::warning::Reached 270m soft timeout; ccache will now be saved. Re-run workflow to resume and finish."
+            echo "::warning::Reached 5h15m wall-clock soft timeout; ccache will now be saved cleanly."
             exit 124
           fi
           exit "$rc"
