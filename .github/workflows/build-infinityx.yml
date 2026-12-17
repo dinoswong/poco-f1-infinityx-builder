@@ -335,6 +335,28 @@ jobs:
             echo "Patched soong_build/main.go with SetGCPercent(60) + SetMemoryLimit(36GiB)"
           fi
 
+          # Patch sm8250 display gralloc legacy header include:
+          # Pruthvik007 kernel_xiaomi_sdm845-419 already defines 128x32 SDM845 alignment in <media/msm_media_info.h>
+          # and does not ship a separate msm_media_info_legacy.h (required by LineageOS sm8250 commit 63a296fe).
+          # Stored under /build/patches-src (outside /build/patches) since pure C/C++ source edits do not alter Phase 1 Soong/Kati graph.
+          for gr_rel in \
+            "hardware/qcom-caf/sm8250/display/gralloc/gr_utils.cpp" \
+            "hardware/qcom-caf/sm8250/display/gralloc/gr_adreno_info.h"; do
+            gr_file="$BUILD_DIR/$gr_rel"
+            if [ -f "$gr_file" ] && grep -q 'media/msm_media_info_legacy.h' "$gr_file"; then
+              if [ "$IS_RO_OFFLOAD" -eq 1 ] && ! mountpoint -q "$gr_file" 2>/dev/null; then
+                gr_dst="/build/patches-src/$gr_rel"
+                mkdir -p "$(dirname "$gr_dst")"
+                cp -a "$gr_file" "$gr_dst"
+                chmod u+w "$gr_dst"
+                sudo mount --bind "$gr_dst" "$gr_file"
+              fi
+              sed_inplace 's|<media/msm_media_info_legacy\.h>|<media/msm_media_info.h>|g' "$gr_file"
+              touch -d "@1760000000" "$gr_file"
+              echo "Patched $gr_rel: msm_media_info_legacy.h -> msm_media_info.h"
+            fi
+          done
+
           if [ "${{ inputs.trim_android }}" = "true" ]; then
             chmod +x "$GITHUB_WORKSPACE/scripts/trim-android.sh"
             IS_RO_OFFLOAD="$IS_RO_OFFLOAD" BUILD_DIR="$BUILD_DIR" "$GITHUB_WORKSPACE/scripts/trim-android.sh"
