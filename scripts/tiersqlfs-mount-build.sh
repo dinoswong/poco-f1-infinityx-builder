@@ -44,6 +44,21 @@ curl -fsSL "$BASE_URL/manifest.json" -o "$META_DIR/manifest.json"
 curl -fsSL "$BASE_URL/meta.db.zst" -o "$META_DIR/meta.db.zst"
 zstd -d -f "$META_DIR/meta.db.zst" -o "$META_DIR/meta.db"
 rm -f "$META_DIR/meta.db.zst"
+python3 - "$META_DIR/meta.db" <<'PY'
+import sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+row = db.execute("SELECT mtime_ns FROM inodes WHERE mtime_ns > 0 ORDER BY id LIMIT 1").fetchone()
+ts = int(row[0]) if row and row[0] else 1760000000000000000
+cur = db.execute(
+    "UPDATE inodes "
+    "SET mtime_ns = CASE WHEN mtime_ns <= 0 THEN ? ELSE mtime_ns END, "
+    "    ctime_ns = CASE WHEN ctime_ns <= 0 THEN ? ELSE ctime_ns END "
+    "WHERE mtime_ns <= 0 OR ctime_ns <= 0",
+    (ts, ts),
+)
+db.commit()
+print(f"Patched {cur.rowcount} zero-timestamp inode(s) in meta.db (ts={ts})")
+PY
 ls -lh "$META_DIR/meta.db" "$META_DIR/manifest.json"
 
 echo "=== [2/4] Starting tiersqlfs-http-blobd sidecar proxy on 127.0.0.1:${LISTEN_PORT} ==="
@@ -120,6 +135,9 @@ for _ in $(seq 1 60); do
   sleep 0.25
 done
 mountpoint -q "$MOUNT_DIR"
+ROOT_MTIME=$(stat -c '%Y' "$MOUNT_DIR")
+echo "Mounted root stat: $(stat -c '%n mtime=%Y ctime=%Z' "$MOUNT_DIR")"
+[ "$ROOT_MTIME" -gt 0 ] || { echo "ERROR: mounted root mtime is still 0 (soong finder will fail)" >&2; exit 1; }
 
 echo "=== [4/4] Bind-mounting writable out/ and vendor/infinity-priv/keys/ ==="
 sudo mount --bind "$OUT_RW_DIR" "$MOUNT_DIR/out"
