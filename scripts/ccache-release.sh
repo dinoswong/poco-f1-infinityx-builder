@@ -53,12 +53,16 @@ case "$MODE" in
       exit 0
     fi
 
-    # Terminate any lingering compiler/build child processes so tar never hits "file changed as we read it"
+    # Terminate any lingering compiler/build child processes by exact comm (-x) so we never match ccache-release.sh itself
     echo "[ccache-release] Stopping any lingering compiler/build processes before archiving ccache..."
-    PROC_PAT='soong_ui|soong_build|ninja|ccache|clang|lld|rustc|javac|metalava|dex2oat|r8|d8'
-    pkill -TERM -f "$PROC_PAT" 2>/dev/null || true
+    BUILD_PROCS=(soong_ui soong_build ninja ccache clang clang++ ld.lld lld rustc javac java dex2oat)
+    for p in "${BUILD_PROCS[@]}"; do
+      pkill -TERM -x "$p" 2>/dev/null || true
+    done
     sleep 3
-    pkill -KILL -f "$PROC_PAT" 2>/dev/null || true
+    for p in "${BUILD_PROCS[@]}"; do
+      pkill -KILL -x "$p" 2>/dev/null || true
+    done
     sleep 1
     sync
 
