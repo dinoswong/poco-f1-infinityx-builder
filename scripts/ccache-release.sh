@@ -52,6 +52,16 @@ case "$MODE" in
       echo "[ccache-release] $CCACHE_DIR does not exist; skipping save."
       exit 0
     fi
+
+    # Terminate any lingering compiler/build child processes so tar never hits "file changed as we read it"
+    echo "[ccache-release] Stopping any lingering compiler/build processes before archiving ccache..."
+    PROC_PAT='soong_ui|soong_build|ninja|ccache|clang|lld|rustc|javac|metalava|dex2oat|r8|d8'
+    pkill -TERM -f "$PROC_PAT" 2>/dev/null || true
+    sleep 3
+    pkill -KILL -f "$PROC_PAT" 2>/dev/null || true
+    sleep 1
+    sync
+
     SIZE_MB="$(du -sm "$CCACHE_DIR" | awk '{print $1}')"
     if [ "${SIZE_MB:-0}" -lt 5 ]; then
       echo "[ccache-release] $CCACHE_DIR is only ${SIZE_MB}M; skipping save."
