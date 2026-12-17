@@ -16,7 +16,7 @@ set -euo pipefail
 #   META_DIR           default /build/tiersqlfs-meta
 #   TOOLS_DIR          default /usr/local/bin
 #   LISTEN_PORT        default 18080
-#   PRELOAD_LIMIT      default 32768
+#   PRELOAD_LIMIT      default 0 (disables partial preload to prevent truncated dir_children on 2M-entry Android meta.db)
 #   HTTP_CACHE_MAX_MB  default 16384
 #   T3_CACHE_MAX_MB    default 4096
 
@@ -31,7 +31,7 @@ T3_CACHE_DIR="${T3_CACHE_DIR:-/build/t3-cache}"
 META_DIR="${META_DIR:-/build/tiersqlfs-meta}"
 TOOLS_DIR="${TOOLS_DIR:-/usr/local/bin}"
 LISTEN_PORT="${LISTEN_PORT:-18080}"
-PRELOAD_LIMIT="${PRELOAD_LIMIT:-32768}"
+PRELOAD_LIMIT="${PRELOAD_LIMIT:-0}"
 HTTP_CACHE_MAX_MB="${HTTP_CACHE_MAX_MB:-16384}"
 T3_CACHE_MAX_MB="${T3_CACHE_MAX_MB:-4096}"
 
