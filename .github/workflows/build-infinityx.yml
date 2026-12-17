@@ -29,6 +29,14 @@ on:
         required: true
         default: true
         type: boolean
+      build_target:
+        description: 'Build target (bacon = full ROM after m nothing; nothing = Soong test only)'
+        required: true
+        default: 'bacon'
+        type: choice
+        options:
+          - bacon
+          - nothing
 
 permissions:
   contents: write
@@ -47,7 +55,7 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            bc bison btrfs-progs build-essential ccache curl flex g++-multilib gcc-multilib \
+            bc bison btrfs-compsize btrfs-progs build-essential ccache curl flex g++-multilib gcc-multilib \
             git git-lfs gnupg gperf imagemagick lib32readline-dev lib32z1-dev \
             libelf-dev liblz4-tool libncurses-dev libsdl1.2-dev libssl-dev \
             libxml2 libxml2-utils lzop patchelf pngcrush python3 python3-mako rsync \
@@ -61,7 +69,7 @@ jobs:
           git config --global user.email "dinosw@gmail.com"
           git config --global color.ui false
 
-      - name: Free disk space, setup swap & unified Zstd Btrfs pool (/build)
+      - name: Free disk space, enable zswap & mount zstd:9 Btrfs pool (/build)
         run: |
           set -euo pipefail
           echo "=== BEFORE CLEANUP ==="
@@ -69,6 +77,10 @@ jobs:
 
           sudo swapoff -a || true
           sudo rm -f /mnt/swapfile /swapfile || true
+          if [ -b /dev/zram0 ]; then
+            sudo swapoff /dev/zram0 2>/dev/null || true
+            echo 1 | sudo tee /sys/block/zram0/reset >/dev/null || true
+          fi
           sudo docker system prune --all --volumes --force || true
           sudo rm -rf \
             /usr/share/dotnet \
@@ -93,23 +105,20 @@ jobs:
           sudo apt-get clean
           sudo rm -rf /var/lib/apt/lists/*
 
-          # Setup real 24GB NVMe disk swap (do NOT rely on ZRAM-only: soong_build needs >16GB working set and ZRAM competes for RAM)
-          if [ -b /dev/zram0 ]; then
-            sudo swapoff /dev/zram0 2>/dev/null || true
-            echo 1 | sudo tee /sys/block/zram0/reset >/dev/null || true
+          # Enable zswap (in-RAM compressed cache in front of dynamic Btrfs swapfile)
+          if [ -d /sys/module/zswap/parameters ]; then
+            echo zstd | sudo tee /sys/module/zswap/parameters/compressor >/dev/null 2>&1 || \
+              echo lz4 | sudo tee /sys/module/zswap/parameters/compressor >/dev/null 2>&1 || true
+            echo 40 | sudo tee /sys/module/zswap/parameters/max_pool_percent >/dev/null 2>&1 || true
+            echo 1 | sudo tee /sys/module/zswap/parameters/enabled >/dev/null 2>&1 || true
+            echo "zswap enabled=$(cat /sys/module/zswap/parameters/enabled 2>/dev/null) comp=$(cat /sys/module/zswap/parameters/compressor 2>/dev/null)"
           fi
-          sudo fallocate -l 24G /swapfile
-          sudo chmod 600 /swapfile
-          sudo mkswap /swapfile
-          sudo swapon /swapfile
-          sudo sysctl -w vm.swappiness=20
-          echo "Enabled 24GB NVMe disk swap at /swapfile (ZRAM disabled to prevent RAM-on-RAM thrash)"
-          free -h
+          sudo sysctl -w vm.swappiness=60 vm.page-cluster=0
 
           echo "=== AFTER CLEANUP ==="
           df -h
 
-          # Combine free space from / and /mnt into ONE Zstd-compressed Btrfs pool (~2.5x effective capacity)
+          # Give 100% of available space (0GB static swap during sync!) to Zstd:9 Btrfs pool (/build)
           ROOT_DEV=$(df --output=source / | tail -n1)
           MNT_DEV=$(df --output=source /mnt 2>/dev/null | tail -n1 || echo "$ROOT_DEV")
           ROOT_AVAIL=$(df -BG --output=avail / | tail -n1 | tr -dc '0-9')
@@ -122,7 +131,6 @@ jobs:
             sudo fallocate -l "${ROOT_LOOP_GB}G" /root_pool.img
             LOOPS+=("$(sudo losetup -f --show /root_pool.img)")
           fi
-          # If /mnt is a separate mount, add its free space (reserving 2GB headroom)
           if [ "$MNT_DEV" != "$ROOT_DEV" ] && [ "$MNT_AVAIL" -ge 12 ]; then
             MNT_LOOP_GB=$(( MNT_AVAIL - 2 ))
             sudo fallocate -l "${MNT_LOOP_GB}G" /mnt/mnt_pool.img
@@ -132,7 +140,8 @@ jobs:
           echo "Creating Btrfs single pool across: ${LOOPS[*]} (root=${ROOT_LOOP_GB}G, mnt=${MNT_LOOP_GB:-0}G)"
           sudo mkfs.btrfs -f -d single -m single "${LOOPS[@]}"
           sudo mkdir -p /build
-          sudo mount -o compress-force=zstd:3,noatime,discard=async,space_cache=v2 "${LOOPS[0]}" /build
+          # Use high compression (zstd:9) during network-bound repo sync; remount zstd:3 before build
+          sudo mount -o compress-force=zstd:9,noatime,discard=async,space_cache=v2 "${LOOPS[0]}" /build
           sudo mkdir -p /build/rom /build/ccache /build/tmp
           sudo chown -R "$(id -u):$(id -g)" /build
 
@@ -141,7 +150,9 @@ jobs:
           echo "TMPDIR=/build/tmp" >> "$GITHUB_ENV"
           echo "USE_CCACHE=1" >> "$GITHUB_ENV"
           echo "CCACHE_EXEC=/usr/bin/ccache" >> "$GITHUB_ENV"
+          echo "CC_WRAPPER=/usr/bin/ccache" >> "$GITHUB_ENV"
           df -h / /mnt /build
+          free -h
 
       - name: Restore ccache across runs
         uses: actions/cache/restore@v4
@@ -168,6 +179,9 @@ jobs:
           fi
           df -h / /mnt /build
           sudo btrfs filesystem usage -h /build || true
+          echo "=== /build/rom zstd:9 COMPRESSION RATIO ==="
+          du -sh "$BUILD_DIR" || true
+          sudo compsize "$BUILD_DIR" || true
 
       - name: Configure beryllium product flags for Project Infinity-X
         run: |
@@ -197,11 +211,11 @@ jobs:
             echo "Patched libwfdservice Android.bp + ELF DT_NEEDED from audio.common.types V4 -> V5"
           fi
 
-          # Limit soong_build Go heap inside 16GB runner RAM (env -i strips GOGC/GOMEMLIMIT so patch main.go directly)
+          # Set safe Go memory ceiling above Android 17 soong_build live heap (20-25GiB) and below 56GiB RAM+Swap
           SOONG_MAIN="$BUILD_DIR/build/soong/cmd/soong_build/main.go"
           if [ -f "$SOONG_MAIN" ] && ! grep -q 'SetMemoryLimit' "$SOONG_MAIN"; then
-            python3 -c 'import sys; p=sys.argv[1]; s=open(p).read(); assert "\"runtime\"\n" in s and "func main() {\n" in s; s=s.replace("\"runtime\"\n","\"runtime\"\n\t\"runtime/debug\"\n",1).replace("func main() {\n","func main() {\n\tdebug.SetGCPercent(20)\n\tdebug.SetMemoryLimit(12 << 30)\n",1); open(p,"w").write(s)' "$SOONG_MAIN"
-            echo "Patched soong_build/main.go with SetGCPercent(20) + SetMemoryLimit(12GiB)"
+            python3 -c 'import sys; p=sys.argv[1]; s=open(p).read(); assert "\"runtime\"\n" in s and "func main() {\n" in s; s=s.replace("\"runtime\"\n","\"runtime\"\n\t\"runtime/debug\"\n",1).replace("func main() {\n","func main() {\n\tdebug.SetGCPercent(60)\n\tdebug.SetMemoryLimit(36 << 30)\n",1); open(p,"w").write(s)' "$SOONG_MAIN"
+            echo "Patched soong_build/main.go with SetGCPercent(60) + SetMemoryLimit(36GiB)"
           fi
 
           echo "=== AndroidProducts.mk ==="
@@ -229,36 +243,83 @@ jobs:
           rm -rf "$BUILD_DIR/vendor/infinity-priv/keys/.git"
           echo "Private signing keys cloned: $(ls -1 "$BUILD_DIR/vendor/infinity-priv/keys"/*.pk8 | wc -l) .pk8 files"
 
-      - name: Configure ccache & build ROM
+      - name: Configure ccache & build ROM (two-phase dynamic swap)
         run: |
           set -euo pipefail
           cd "$BUILD_DIR"
-          ccache -M 6G
+
+          # Protect GitHub Actions Runner from OOM killer
+          for pid in $(pgrep -f 'Runner\.(Listener|Worker)' 2>/dev/null || true); do
+            echo -1000 | sudo tee "/proc/$pid/oom_score_adj" >/dev/null 2>&1 || true
+          done
+
+          # Remount /build to fast zstd:3 for out/ writes (synced source stays zstd:9!)
+          sudo mount -o remount,compress-force=zstd:3 /build
+
+          ccache -M 4G
           ccache -o compression=true
           ccache -o compression_level=6
+          ccache -o compiler_check=content
           ccache -o sloppiness=time_macros
           ccache -z
           ccache -s
 
           export _JAVA_OPTIONS="-Xmx4g"
-          export GOGC=40
-          export GOMEMLIMIT=12GiB
+          export SOONG_NINJA=ninja
           export ALLOW_MISSING_DEPENDENCIES=true
           export BUILD_USERNAME="dinoswong"
           export BUILD_HOSTNAME="github-actions"
+
+          # Background telemetry logger (every 60s)
+          (while true; do
+            sleep 60
+            echo "=== [$(date -u +%H:%M:%S)] MEM/SWAP/DISK ==="
+            free -m | awk '/Mem|Swap/{printf "%s total=%sM used=%sM free=%sM avail=%sM\n",$1,$2,$3,$4,$7}'
+            df -h / /build | tail -n +2
+          done) &
+          MON_PID=$!
+          trap 'kill "$MON_PID" 2>/dev/null || true' EXIT
+
           set +u
           source build/envsetup.sh
           lunch "infinity_beryllium-${{ inputs.build_type }}"
           set -u
 
-          # Soft timeout at 290m (4h50m) so GitHub's 360m hard kill never interrupts ccache save
+          # Phase 1: 40G dynamic Btrfs swapfile for soong_build (m nothing) -> 56GB RAM+Swap
+          echo "=== Phase 1: Allocating 40G dynamic Btrfs swapfile for m nothing (soong_build) ==="
+          sudo btrfs filesystem mkswapfile --size 40g /build/swapfile
+          sudo swapon /build/swapfile
+          free -h
+
+          m nothing -j"${{ inputs.jobs }}"
+          echo "=== Phase 1 (m nothing / soong_build) PASSED! ==="
+          free -h
+          sudo btrfs filesystem usage -h /build || true
+
+          if [ "${{ inputs.build_target }}" = "nothing" ]; then
+            echo "build_target=nothing requested; stopping cleanly after Soong verification."
+            sudo swapoff /build/swapfile && sudo rm -f /build/swapfile
+            exit 0
+          fi
+
+          # Phase 2: Reclaim 40G swapfile -> shrink to 16G for m bacon (~57GiB raw free for out/)
+          echo "=== Phase 2: Shrinking swapfile 40G -> 16G to reclaim disk for out/ ==="
+          sudo swapoff /build/swapfile
+          sudo rm -f /build/swapfile
+          sudo btrfs filesystem mkswapfile --size 16g /build/swapfile
+          sudo swapon /build/swapfile
+          free -h
+          df -h / /build
+
+          # Soft timeout at 270m (4h30m) so GitHub's 360m hard kill never interrupts ccache save
           set +e
-          timeout --signal=TERM --kill-after=60 290m m bacon -j"${{ inputs.jobs }}"
+          timeout --signal=TERM --kill-after=60 270m m bacon -j"${{ inputs.jobs }}"
           rc=$?
           set -e
           ccache -s
+          sudo compsize "$BUILD_DIR/out" 2>/dev/null || true
           if [ "$rc" -eq 124 ]; then
-            echo "::warning::Reached 290m soft timeout; ccache will now be saved. Re-run workflow to resume and finish."
+            echo "::warning::Reached 270m soft timeout; ccache will now be saved. Re-run workflow to resume and finish."
             exit 124
           fi
           exit "$rc"
@@ -271,6 +332,7 @@ jobs:
           key: ccache-beryllium-${{ inputs.rom_branch }}-${{ github.run_id }}
 
       - name: Export signing cert fingerprints & collect artifacts
+        if: inputs.build_target == 'bacon'
         run: |
           set -euo pipefail
           OUT="$BUILD_DIR/out/target/product/beryllium"
@@ -291,6 +353,7 @@ jobs:
           ls -lh "$GITHUB_WORKSPACE/release-assets"
 
       - name: Upload ROM to GitHub Releases
+        if: inputs.build_target == 'bacon'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: "beryllium-a17-${{ github.run_id }}"
