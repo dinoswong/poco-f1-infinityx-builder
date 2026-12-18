@@ -63,6 +63,16 @@ on:
         required: true
         default: false
         type: boolean
+      use_out_checkpoint:
+        description: 'Restore rolling incremental out/ checkpoint if available for matching PHASE1_KEY (skips completed Ninja actions)'
+        required: true
+        default: true
+        type: boolean
+      save_out_checkpoint:
+        description: 'Save rolling incremental out/ checkpoint on incomplete bacon runs (uses 4h40m soft timeout to reserve 80m for save)'
+        required: true
+        default: true
+        type: boolean
 
 permissions:
   contents: write
@@ -438,10 +448,13 @@ jobs:
           export BUILD_USERNAME="dinoswong"
           export BUILD_HOSTNAME="github-actions"
 
-          # Phase 1 Soong/Kati graph cache (RO TierSQLFS mode): pin mtimes & restore BEFORE lunch (anonymous curl, no token)
+          # Phase 1 Soong/Kati graph & rolling out/ checkpoint restore (RO TierSQLFS mode):
+          # pin mtimes & restore BEFORE lunch (anonymous public curl, zero GITHUB_TOKEN)
           PHASE1_GRAPH_TAG="soong-graph-beryllium-a${{ inputs.rom_branch }}"
+          OUT_CKPT_TAG="out-ckpt-beryllium-a${{ inputs.rom_branch }}"
           PHASE1_KEY=""
           PHASE1_HIT=0
+          OUT_CKPT_HIT=0
           if [ -n "${{ inputs.source_snapshot_tag }}" ]; then
             chmod +x "$GITHUB_WORKSPACE/scripts/phase1-graph-release.sh"
             "$GITHUB_WORKSPACE/scripts/phase1-graph-release.sh" pin-mtimes /build/patches /build/keys 1760000000
@@ -454,13 +467,29 @@ jobs:
               TRIM_ANDROID="${{ inputs.trim_android }}" \
               "$GITHUB_WORKSPACE/scripts/phase1-graph-release.sh" key /build/patches /build/keys
             )"
-            echo "=== Phase 1 graph key: ${PHASE1_KEY} (release: ${PHASE1_GRAPH_TAG}) ==="
-            if "$GITHUB_WORKSPACE/scripts/phase1-graph-release.sh" restore \
-                "${GITHUB_REPOSITORY}" "${PHASE1_GRAPH_TAG}" "${PHASE1_KEY}" /build/out; then
-              PHASE1_HIT=1
-            else
-              rc=$?
-              [ "$rc" -eq 2 ] || exit "$rc"
+            echo "=== Phase 1 graph key: ${PHASE1_KEY} (graph: ${PHASE1_GRAPH_TAG}, out-ckpt: ${OUT_CKPT_TAG}) ==="
+
+            # For bacon builds, try full incremental out/ checkpoint first (supersedes phase1-graph)
+            if [ "${{ inputs.build_target }}" = "bacon" ] && [ "${{ inputs.use_out_checkpoint }}" = "true" ]; then
+              chmod +x "$GITHUB_WORKSPACE/scripts/out-checkpoint-release.sh"
+              if "$GITHUB_WORKSPACE/scripts/out-checkpoint-release.sh" restore \
+                  "${GITHUB_REPOSITORY}" "${OUT_CKPT_TAG}" "${PHASE1_KEY}" /build/out /build/patches-src; then
+                OUT_CKPT_HIT=1
+                PHASE1_HIT=1
+              else
+                ckpt_rc=$?
+                [ "$ckpt_rc" -eq 2 ] || exit "$ckpt_rc"
+              fi
+            fi
+
+            if [ "$OUT_CKPT_HIT" -ne 1 ]; then
+              if "$GITHUB_WORKSPACE/scripts/phase1-graph-release.sh" restore \
+                  "${GITHUB_REPOSITORY}" "${PHASE1_GRAPH_TAG}" "${PHASE1_KEY}" /build/out; then
+                PHASE1_HIT=1
+              else
+                rc=$?
+                [ "$rc" -eq 2 ] || exit "$rc"
+              fi
             fi
           fi
 
@@ -473,6 +502,8 @@ jobs:
           echo "PHASE1_GRAPH_TAG=${PHASE1_GRAPH_TAG}" >> "$GITHUB_ENV"
           echo "PHASE1_KEY=${PHASE1_KEY}" >> "$GITHUB_ENV"
           echo "PHASE1_HIT=${PHASE1_HIT}" >> "$GITHUB_ENV"
+          echo "OUT_CKPT_TAG=${OUT_CKPT_TAG}" >> "$GITHUB_ENV"
+          echo "OUT_CKPT_HIT=${OUT_CKPT_HIT}" >> "$GITHUB_ENV"
 
           # Background telemetry logger (every 60s)
           (while true; do
@@ -547,7 +578,7 @@ jobs:
           "$GITHUB_WORKSPACE/scripts/phase1-graph-release.sh" save \
             "${GITHUB_REPOSITORY}" "${PHASE1_GRAPH_TAG}" "${PHASE1_KEY}" /build/out
 
-      - name: Phase 2 — Build ROM (m bacon, dynamic swap & 5h15m soft timeout)
+      - name: Phase 2 — Build ROM (m bacon, dynamic swap & soft timeout)
         if: inputs.build_target == 'bacon'
         run: |
           set -euo pipefail
@@ -590,12 +621,20 @@ jobs:
           free -h
           df -h / /build
 
-          # Wall-clock 5h15m (18900s) soft timeout from JOB_START_EPOCH -> always reserves 45m for Save ccache
+          # Wall-clock soft timeout from JOB_START_EPOCH:
+          # - save_out_checkpoint=true : 4h40m (16800s) -> reserves 80m before 360m hard kill for Save ccache + Save out/ checkpoint
+          # - save_out_checkpoint=false: 5h15m (18900s) -> reserves 45m for Save ccache
+          SOFT_CAP_SEC=18900
+          SOFT_CAP_LABEL="5h15m"
+          if [ "${{ inputs.save_out_checkpoint }}" = "true" ]; then
+            SOFT_CAP_SEC=16800
+            SOFT_CAP_LABEL="4h40m"
+          fi
           NOW_EPOCH=$(date +%s)
           ELAPSED=$(( NOW_EPOCH - JOB_START_EPOCH ))
-          REMAINING=$(( 18900 - ELAPSED ))
+          REMAINING=$(( SOFT_CAP_SEC - ELAPSED ))
           if [ "$REMAINING" -lt 300 ]; then
-            echo "::warning::Less than 5m remaining before 5h15m wall-clock cap; skipping m bacon to save ccache."
+            echo "::warning::Less than 5m remaining before ${SOFT_CAP_LABEL} wall-clock cap; skipping m bacon to save caches."
             exit 124
           fi
 
@@ -674,11 +713,39 @@ jobs:
           wait "$MON_PID" 2>/dev/null || true
           trap - EXIT
 
-          FINAL_PROG=$(tail -c 262144 "$PHASE2_LOG" 2>/dev/null | tr '\r' '\n' | grep -E '^\[[[:space:]]*[0-9]+%[[:space:]]+[0-9]+/[0-9]+' | tail -n 1 || true)
-          [ -z "$FINAL_PROG" ] && FINAL_PROG="(no progress line captured)"
+          # Parse latest real Ninja progress BEFORE SIGTERM cancellation re-numbering (e.g. [100% 137787/137787])
+          read -r PHASE2_CUR PHASE2_TOT FINAL_PROG < <(
+            python3 - "$PHASE2_LOG" <<'PY' || echo "0 0 (no progress line captured)"
+          import re, sys
+          path = sys.argv[1]
+          try:
+              with open(path, "rb") as f:
+                  f.seek(0, 2)
+                  sz = f.tell()
+                  f.seek(max(0, sz - 1048576))
+                  chunk = f.read().decode("utf-8", "replace").replace("\r", "\n")
+              for marker in ("Got signal: terminated", "ninja: build stopped"):
+                  idx = chunk.find(marker)
+                  if idx != -1:
+                      chunk = chunk[:idx]
+              matches = list(re.finditer(r"(\[\s*\d+%\s+(\d+)/(\d+)[^\]]*\][^\n]*)", chunk))
+              if matches:
+                  m = matches[-1]
+                  line = re.sub(r"\s+", " ", m.group(1)).strip()[:120]
+                  print(f"{m.group(2)} {m.group(3)} {line}")
+              else:
+                  print("0 0 (no progress line captured)")
+          except Exception:
+              print("0 0 (no progress line captured)")
+          PY
+          )
+          echo "PHASE2_RC=${rc}" >> "$GITHUB_ENV"
+          echo "PHASE2_CUR=${PHASE2_CUR:-0}" >> "$GITHUB_ENV"
+          echo "PHASE2_TOT=${PHASE2_TOT:-0}" >> "$GITHUB_ENV"
+
           PHASE2_ELAPSED_M=$(( ($(date +%s) - PHASE2_START_EPOCH) / 60 ))
           LOG_MB=$(awk -v b="$(stat -c%s "$PHASE2_LOG" 2>/dev/null || echo 0)" 'BEGIN{printf "%.1f", b/1048576}')
-          echo "=== Phase 2 finished: rc=${rc}, elapsed=${PHASE2_ELAPSED_M}m, log=${LOG_MB}MiB ==="
+          echo "=== Phase 2 finished: rc=${rc}, elapsed=${PHASE2_ELAPSED_M}m, cur=${PHASE2_CUR:-0}/${PHASE2_TOT:-0}, log=${LOG_MB}MiB ==="
           echo "=== Final progress: ${FINAL_PROG} ==="
 
           if [ "$rc" -ne 0 ] && [ "$rc" -ne 124 ]; then
@@ -694,7 +761,7 @@ jobs:
             tail -n 40 "$PHASE2_LOG" || true
           fi
 
-          CCACHE_SUMMARY=$(ccache -s 2>&1 || true)
+          CCACHE_SUMMARY=$(ccache -s -v 2>&1 || ccache -s 2>&1 || true)
           printf '%s\n' "$CCACHE_SUMMARY"
           sudo compsize "$BUILD_DIR/out" 2>/dev/null || true
 
@@ -704,7 +771,7 @@ jobs:
             if [ "$rc" -eq 0 ]; then
               STATUS_LABEL="SUCCESS"
             elif [ "$rc" -eq 124 ]; then
-              STATUS_LABEL="SOFT TIMEOUT (5h15m)"
+              STATUS_LABEL="SOFT TIMEOUT (${SOFT_CAP_LABEL})"
             fi
             {
               echo "### Phase 2 Build Summary (\`m bacon -j${{ inputs.jobs }}\`)"
@@ -712,11 +779,12 @@ jobs:
               echo "| Metric | Value |"
               echo "|---|---|"
               echo "| Status | ${STATUS_LABEL} (exit \`${rc}\`) |"
-              echo "| Elapsed | ${PHASE2_ELAPSED_M}m |"
+              echo "| Elapsed | ${PHASE2_ELAPSED_M}m (soft cap: ${SOFT_CAP_LABEL}) |"
+              echo "| Out checkpoint restored | \`${OUT_CKPT_HIT:-0}\` |"
               echo "| Final progress | \`${FINAL_PROG_MD}\` |"
               echo "| Verbose log size | ${LOG_MB} MiB (\`${PHASE2_LOG}\`) |"
               echo ""
-              echo "<details><summary>ccache -s</summary>"
+              echo "<details><summary>ccache -s -v</summary>"
               echo ""
               echo '```'
               printf '%s\n' "$CCACHE_SUMMARY"
@@ -732,7 +800,7 @@ jobs:
           fi
 
           if [ "$rc" -eq 124 ]; then
-            echo "::warning::Reached 5h15m wall-clock soft timeout; ccache will now be saved cleanly."
+            echo "::warning::Reached ${SOFT_CAP_LABEL} wall-clock soft timeout; ccache and out/ checkpoint will now be saved cleanly."
             exit 124
           fi
           exit "$rc"
@@ -760,6 +828,17 @@ jobs:
           chmod +x "$GITHUB_WORKSPACE/scripts/ccache-release.sh"
           "$GITHUB_WORKSPACE/scripts/ccache-release.sh" save \
             "${GITHUB_REPOSITORY}" "ccache-beryllium-a${{ inputs.rom_branch }}" "${CCACHE_DIR}"
+
+      - name: Save rolling out/ checkpoint to GitHub Release (on incomplete bacon build)
+        if: always() && inputs.build_target == 'bacon' && inputs.save_out_checkpoint && env.PHASE1_KEY != '' && env.PHASE2_RC != '' && env.PHASE2_RC != '0'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          chmod +x "$GITHUB_WORKSPACE/scripts/out-checkpoint-release.sh"
+          "$GITHUB_WORKSPACE/scripts/out-checkpoint-release.sh" save \
+            "${GITHUB_REPOSITORY}" "${OUT_CKPT_TAG}" "${PHASE1_KEY}" /build/out \
+            "${PHASE2_CUR:-0}" "${PHASE2_TOT:-0}" /build/patches-src
 
       - name: Export signing cert fingerprints & collect artifacts
         if: inputs.build_target == 'bacon'
