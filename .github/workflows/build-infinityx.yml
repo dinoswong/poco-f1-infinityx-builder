@@ -402,6 +402,27 @@ jobs:
             echo "Patched $doze_rel: added doze_settings_help_title/text strings"
           fi
 
+          # Patch vendor sepolicy unknown type (Run #20 frontier failure):
+          # hal_camera_default.te references persist_camera_file but no vendor
+          # policy file declares it, so checkpolicy fails vendor_sepolicy.
+          # Declare it in the referencing file. Pure policy edit under
+          # /build/patches-src, PHASE1_KEY unchanged; touch to now so ninja
+          # reruns checkpolicy against the restored out/ checkpoint.
+          sep_rel="device/xiaomi/sdm845-common/sepolicy/vendor/hal_camera_default.te"
+          sep_file="$BUILD_DIR/$sep_rel"
+          if [ -f "$sep_file" ] && grep -q 'persist_camera_file' "$sep_file" && ! grep -q '^type persist_camera_file' "$sep_file"; then
+            if [ "$IS_RO_OFFLOAD" -eq 1 ] && ! mountpoint -q "$sep_file" 2>/dev/null; then
+              sep_dst="/build/patches-src/$sep_rel"
+              mkdir -p "$(dirname "$sep_dst")"
+              cp -a "$sep_file" "$sep_dst"
+              chmod u+w "$sep_dst"
+              sudo mount --bind "$sep_dst" "$sep_file"
+            fi
+            python3 -c 'import sys; p=sys.argv[1]; s=open(p).read(); decl="type persist_camera_file, file_type;\n\n"; open(p,"w").write(decl+s)' "$sep_file"
+            touch "$sep_file"
+            echo "Patched $sep_rel: declared persist_camera_file type"
+          fi
+
           if [ "${{ inputs.trim_android }}" = "true" ]; then
             chmod +x "$GITHUB_WORKSPACE/scripts/trim-android.sh"
             IS_RO_OFFLOAD="$IS_RO_OFFLOAD" BUILD_DIR="$BUILD_DIR" "$GITHUB_WORKSPACE/scripts/trim-android.sh"
