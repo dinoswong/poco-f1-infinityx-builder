@@ -566,16 +566,6 @@ jobs:
             export SKIP_ABI_CHECKS=true
           fi
 
-          # Background telemetry logger (every 60s)
-          (while true; do
-            sleep 60
-            echo "=== [$(date -u +%H:%M:%S)] MEM/SWAP/DISK ==="
-            free -m | awk '/Mem|Swap/{printf "%s total=%sM used=%sM free=%sM avail=%sM\n",$1,$2,$3,$4,$7}'
-            df -h / /build | tail -n +2
-          done) &
-          MON_PID=$!
-          trap 'kill "$MON_PID" 2>/dev/null || true' EXIT
-
           set +u
           source build/envsetup.sh
           export BUILD_USERNAME="dinoswong"
@@ -608,13 +598,132 @@ jobs:
             echo "::warning::Less than 5m remaining before 5h15m wall-clock cap; skipping m bacon to save ccache."
             exit 124
           fi
-          echo "=== Phase 2: Starting m bacon -j${{ inputs.jobs }} (wall-clock budget: ${REMAINING}s) ==="
+
+          mkdir -p /build/tmp
+          PHASE2_LOG="/build/tmp/phase2-bacon.log"
+          : > "$PHASE2_LOG"
+          PHASE2_START_EPOCH=$(date +%s)
+
+          # Compact live console heartbeat (every 120s -> ~150 lines over 5h; prevents GitHub Web Console truncation)
+          (
+            set +e
+            SLEEP_PID=""
+            trap '[ -n "${SLEEP_PID:-}" ] && kill "$SLEEP_PID" 2>/dev/null || true; exit 0' TERM INT
+            LAST_PROG="(initializing)"
+            LAST_SIZE=0
+            IDLE_TICKS=0
+            NEXT_NOTICE=10
+            while true; do
+              sleep 120 >/dev/null 2>&1 &
+              SLEEP_PID=$!
+              wait "$SLEEP_PID" 2>/dev/null || true
+              SLEEP_PID=""
+
+              now_ts=$(date -u +%H:%M:%SZ)
+              elapsed_m=$(( ($(date +%s) - PHASE2_START_EPOCH) / 60 ))
+              cur_size=$(stat -c%s "$PHASE2_LOG" 2>/dev/null || echo 0)
+              delta_kb=$(( (cur_size - LAST_SIZE) / 1024 ))
+              size_mb=$(awk -v b="$cur_size" 'BEGIN{printf "%.1f", b/1048576}')
+
+              # Parse latest Soong/Ninja progress tag from tail of log (avoid append-only .ninja_log line count)
+              prog_line=$(tail -c 131072 "$PHASE2_LOG" 2>/dev/null | tr '\r' '\n' | grep -E '^\[[[:space:]]*[0-9]+%[[:space:]]+[0-9]+/[0-9]+' | tail -n 1 || true)
+              if [ -n "$prog_line" ]; then
+                LAST_PROG="${prog_line:0:110}"
+              fi
+
+              if [ "$cur_size" -eq "$LAST_SIZE" ]; then
+                IDLE_TICKS=$(( IDLE_TICKS + 1 ))
+              else
+                IDLE_TICKS=0
+              fi
+              LAST_SIZE=$cur_size
+
+              mem_swap=$(free -m 2>/dev/null | awk '/^Mem:/{m=sprintf("%s/%sM",$3,$2)} /^Swap:/{s=sprintf("%s/%sM",$3,$2)} END{printf "MEM=%s SWAP=%s",m,s}')
+              psi_mem=$(awk '/^some /{s=$3} /^full /{f=$3} END{if(s!="") printf "PSI_MEM(some:%s,full:%s)",s,f; else printf "PSI_MEM=n/a"}' /proc/pressure/memory 2>/dev/null || echo "PSI_MEM=n/a")
+              disk_info=$(df -Ph / /build 2>/dev/null | awk 'NR==2{r=$3"/"$2"("$5")"} NR==3{b=$3"/"$2"("$5")"} END{printf "DISK /=%s /build=%s",r,b}')
+
+              idle_tag=""
+              if [ "$IDLE_TICKS" -ge 3 ]; then
+                idle_tag=" [idle=$(( IDLE_TICKS * 2 ))m]"
+              fi
+
+              echo "[${now_ts} +${elapsed_m}m] ${LAST_PROG} | log=${size_mb}M(+${delta_kb}K)${idle_tag} | ${mem_swap} | ${psi_mem} | ${disk_info}"
+
+              if [ "$IDLE_TICKS" -ge 3 ]; then
+                top_procs=$(ps -eo pcpu,pmem,stat,comm --sort=-pcpu 2>/dev/null | awk 'NR>1 && NR<=4{printf "%s(%s%%/%s%%/%s) ",$4,$1,$2,$3}' || true)
+                echo "  top-cpu: ${top_procs}"
+              fi
+
+              # Coarse 10% milestone annotation (<=10 per step, jump-safe for fast ccache bursts)
+              pct=$(printf '%s\n' "$LAST_PROG" | sed -n 's/^\[[[:space:]]*\([0-9][0-9]*\)%.*/\1/p')
+              if [ -n "$pct" ] && [ "$((10#$pct))" -ge "$NEXT_NOTICE" ] && [ "$NEXT_NOTICE" -le 100 ]; then
+                prog_short=$(printf '%s\n' "$LAST_PROG" | grep -oE '^\[[^]]+\]' || echo "${pct}%")
+                echo "::notice title=Phase 2 Progress (${pct}%)::[${now_ts} +${elapsed_m}m] ${prog_short} | ${mem_swap} | ${disk_info}"
+                NEXT_NOTICE=$(( (10#$pct / 10 + 1) * 10 ))
+              fi
+            done
+          ) &
+          MON_PID=$!
+          trap 'kill "$MON_PID" 2>/dev/null || true; wait "$MON_PID" 2>/dev/null || true' EXIT
+
+          echo "=== Phase 2: Starting m bacon -j${{ inputs.jobs }} (wall-clock budget: ${REMAINING}s, verbose log: ${PHASE2_LOG}) ==="
           set +e
-          timeout --signal=TERM --kill-after=60 "${REMAINING}s" m bacon -j"${{ inputs.jobs }}"
+          timeout --signal=TERM --kill-after=60 "${REMAINING}s" m bacon -j"${{ inputs.jobs }}" > "$PHASE2_LOG" 2>&1
           rc=$?
-          set -e
-          ccache -s
+          kill "$MON_PID" 2>/dev/null || true
+          wait "$MON_PID" 2>/dev/null || true
+          trap - EXIT
+
+          FINAL_PROG=$(tail -c 262144 "$PHASE2_LOG" 2>/dev/null | tr '\r' '\n' | grep -E '^\[[[:space:]]*[0-9]+%[[:space:]]+[0-9]+/[0-9]+' | tail -n 1 || true)
+          [ -z "$FINAL_PROG" ] && FINAL_PROG="(no progress line captured)"
+          PHASE2_ELAPSED_M=$(( ($(date +%s) - PHASE2_START_EPOCH) / 60 ))
+          LOG_MB=$(awk -v b="$(stat -c%s "$PHASE2_LOG" 2>/dev/null || echo 0)" 'BEGIN{printf "%.1f", b/1048576}')
+          echo "=== Phase 2 finished: rc=${rc}, elapsed=${PHASE2_ELAPSED_M}m, log=${LOG_MB}MiB ==="
+          echo "=== Final progress: ${FINAL_PROG} ==="
+
+          if [ "$rc" -ne 0 ] && [ "$rc" -ne 124 ]; then
+            FAIL_LINE=$(grep -n '^FAILED:' "$PHASE2_LOG" 2>/dev/null | tail -n 1 | cut -d: -f1 || true)
+            if [ -n "$FAIL_LINE" ]; then
+              echo "=== Last FAILED block (from line ${FAIL_LINE}, max 200 lines) ==="
+              sed -n "${FAIL_LINE},$((FAIL_LINE + 199))p" "$PHASE2_LOG" || true
+            fi
+            echo "=== Tail of ${PHASE2_LOG} (last 80 lines) ==="
+            tail -n 80 "$PHASE2_LOG" || true
+          elif [ "$rc" -eq 124 ]; then
+            echo "=== Soft-timeout tail of ${PHASE2_LOG} (last 40 lines) ==="
+            tail -n 40 "$PHASE2_LOG" || true
+          fi
+
+          CCACHE_SUMMARY=$(ccache -s 2>&1 || true)
+          printf '%s\n' "$CCACHE_SUMMARY"
           sudo compsize "$BUILD_DIR/out" 2>/dev/null || true
+
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            FINAL_PROG_MD=$(printf '%s' "${FINAL_PROG:0:120}" | tr '|`' '/ ')
+            STATUS_LABEL="FAILED"
+            if [ "$rc" -eq 0 ]; then
+              STATUS_LABEL="SUCCESS"
+            elif [ "$rc" -eq 124 ]; then
+              STATUS_LABEL="SOFT TIMEOUT (5h15m)"
+            fi
+            {
+              echo "### Phase 2 Build Summary (\`m bacon -j${{ inputs.jobs }}\`)"
+              echo ""
+              echo "| Metric | Value |"
+              echo "|---|---|"
+              echo "| Status | ${STATUS_LABEL} (exit \`${rc}\`) |"
+              echo "| Elapsed | ${PHASE2_ELAPSED_M}m |"
+              echo "| Final progress | \`${FINAL_PROG_MD}\` |"
+              echo "| Verbose log size | ${LOG_MB} MiB (\`${PHASE2_LOG}\`) |"
+              echo ""
+              echo "<details><summary>ccache -s</summary>"
+              echo ""
+              echo '```'
+              printf '%s\n' "$CCACHE_SUMMARY"
+              echo '```'
+              echo "</details>"
+            } >> "$GITHUB_STEP_SUMMARY" || true
+          fi
 
           # Zero-cost GitHub Release CDN Range probe (verifies 206 Partial Content support)
           if [ -n "${{ inputs.tools_tag }}" ]; then
