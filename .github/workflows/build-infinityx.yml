@@ -381,6 +381,27 @@ jobs:
             fi
           done
 
+          # Patch XiaomiParts missing doze help strings (Run #19 frontier failure):
+          # DozeSettingsFragment.java references R.string.doze_settings_help_title/text
+          # but parts/res/values/strings.xml does not define them. Pure resource edit,
+          # stored under /build/patches-src so PHASE1_KEY/graph stay unchanged.
+          # NOTE: touch to now (not the 1760000000 pin) so ninja reruns aapt against
+          # the restored out/ checkpoint whose R.java predates this fix.
+          doze_rel="device/xiaomi/sdm845-common/parts/res/values/strings.xml"
+          doze_file="$BUILD_DIR/$doze_rel"
+          if [ -f "$doze_file" ] && ! grep -q 'doze_settings_help_title' "$doze_file"; then
+            if [ "$IS_RO_OFFLOAD" -eq 1 ] && ! mountpoint -q "$doze_file" 2>/dev/null; then
+              doze_dst="/build/patches-src/$doze_rel"
+              mkdir -p "$(dirname "$doze_dst")"
+              cp -a "$doze_file" "$doze_dst"
+              chmod u+w "$doze_dst"
+              sudo mount --bind "$doze_dst" "$doze_file"
+            fi
+            python3 -c 'import sys; p=sys.argv[1]; s=open(p).read(); assert "</resources>" in s; add="    <string name=\"doze_settings_help_title\">Ambient display</string>\n    <string name=\"doze_settings_help_text\">Ambient display shows notifications and time when the screen is off. Pick up the device or wave your hand over the proximity sensor to wake the ambient display.</string>\n"; s=s.replace("</resources>", add+"</resources>", 1); open(p,"w").write(s)' "$doze_file"
+            touch "$doze_file"
+            echo "Patched $doze_rel: added doze_settings_help_title/text strings"
+          fi
+
           if [ "${{ inputs.trim_android }}" = "true" ]; then
             chmod +x "$GITHUB_WORKSPACE/scripts/trim-android.sh"
             IS_RO_OFFLOAD="$IS_RO_OFFLOAD" BUILD_DIR="$BUILD_DIR" "$GITHUB_WORKSPACE/scripts/trim-android.sh"
