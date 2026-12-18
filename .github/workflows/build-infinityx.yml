@@ -423,6 +423,92 @@ jobs:
             echo "Patched $sep_rel: declared persist_camera_file type"
           fi
 
+          # Patch libwfdcommonutils missing libheif (Run #21 frontier failure):
+          # vendor prebuilt libwfdcommonutils lists libheif in shared_libs but
+          # Soong cannot resolve a vendor variant (module missing dependencies:
+          # libheif, PHASE2_RC=1 at 9969/64369). Prefer making the real libheif
+          # vendor_available (+ namespace import if it declares a namespace);
+          # only if that does not apply, drop the vendor dependency and the
+          # DT_NEEDED entry. All edits go through /build/patches-src bind
+          # mounts (stacked over any existing /build/patches bind mount, whose
+          # contents feed PHASE1_KEY) so PHASE1_KEY/out-ckpt stay valid.
+          # Touch to now: Android.bp graph outputs exist in restored out/, so
+          # Phase 1 m nothing (enforce_no_reanalysis=false) must reanalyse.
+          bind_patches_src_file() {
+            local rel="$1"
+            if [ "$IS_RO_OFFLOAD" -eq 1 ]; then
+              local dst="/build/patches-src/$rel"
+              mkdir -p "$(dirname "$dst")"
+              cp -a "$BUILD_DIR/$rel" "$dst"
+              chmod u+w "$dst"
+              sudo mount --bind "$dst" "$BUILD_DIR/$rel"
+            fi
+          }
+          heif_rel="external/libheif/Android.bp"
+          heif_file="$BUILD_DIR/$heif_rel"
+          echo "=== libheif diagnostics (Run #21 frontier) ==="
+          ls -l "$heif_file" 2>/dev/null || echo "external/libheif/Android.bp absent"
+          grep -n 'name: "libheif"\|vendor_available\|soong_namespace\|apex_available' "$heif_file" 2>/dev/null | head -n 20 || true
+          grep -n 'soong_namespace\|"external/libheif"' "$VBP" 2>/dev/null | head -n 20 || true
+          heif_fixed=0
+          if [ -f "$heif_file" ] && grep -q 'name: "libheif"' "$heif_file" && ! grep -q 'vendor_available: true' "$heif_file"; then
+            bind_patches_src_file "$heif_rel"
+            python3 - "$heif_file" <<'PY'
+          import sys
+          p = sys.argv[1]
+          s = open(p).read()
+          if "vendor_available: false" in s:
+              s = s.replace("vendor_available: false", "vendor_available: true", 1)
+          else:
+              assert 'name: "libheif",' in s
+              s = s.replace('name: "libheif",', 'name: "libheif",\n    vendor_available: true,', 1)
+          open(p, "w").write(s)
+          PY
+            touch "$heif_file"
+            heif_fixed=1
+            echo "Patched $heif_rel: libheif vendor_available: true"
+          fi
+          if [ -f "$heif_file" ] && grep -q 'soong_namespace' "$heif_file" && [ -f "$VBP" ] && grep -q 'soong_namespace' "$VBP" && ! grep -q '"external/libheif"' "$VBP"; then
+            bind_patches_src_file "vendor/xiaomi/sdm845-common/Android.bp"
+            python3 - "$VBP" <<'PY'
+          import sys
+          p = sys.argv[1]
+          s = open(p).read()
+          assert "imports: [" in s
+          s = s.replace("imports: [", 'imports: [\n        "external/libheif",', 1)
+          open(p, "w").write(s)
+          PY
+            touch "$VBP"
+            heif_fixed=1
+            echo "Patched vendor/xiaomi/sdm845-common/Android.bp: imported external/libheif namespace"
+          fi
+          if [ "$heif_fixed" -eq 0 ] && [ -f "$VBP" ] && grep -q '"libheif"' "$VBP"; then
+            bind_patches_src_file "vendor/xiaomi/sdm845-common/Android.bp"
+            python3 - "$VBP" <<'PY'
+          import sys
+          p = sys.argv[1]
+          lines = open(p).readlines()
+          kept = [ln for ln in lines if ln.strip() != '"libheif",']
+          assert len(kept) < len(lines), "no libheif shared_libs entry removed"
+          open(p, "w").writelines(kept)
+          print(f"Removed {len(lines) - len(kept)} libheif shared_libs entries")
+          PY
+            touch "$VBP"
+            while IFS= read -r so_path; do
+              if patchelf --print-needed "$so_path" 2>/dev/null | grep -qx 'libheif.so'; then
+                rel_so="${so_path#"$BUILD_DIR/"}"
+                bind_patches_src_file "$rel_so"
+                tmp_so="$(mktemp)"
+                patchelf --output "$tmp_so" --remove-needed libheif.so "$so_path"
+                cat "$tmp_so" > "$so_path"
+                rm -f "$tmp_so"
+                touch "$so_path"
+                echo "Removed DT_NEEDED libheif.so from $rel_so"
+              fi
+            done < <(find "$BUILD_DIR/vendor/xiaomi/sdm845-common" -name '*.so')
+            echo "Patched vendor libheif dependency away (no vendor_available/namespace fix applied)"
+          fi
+
           if [ "${{ inputs.trim_android }}" = "true" ]; then
             chmod +x "$GITHUB_WORKSPACE/scripts/trim-android.sh"
             IS_RO_OFFLOAD="$IS_RO_OFFLOAD" BUILD_DIR="$BUILD_DIR" "$GITHUB_WORKSPACE/scripts/trim-android.sh"
