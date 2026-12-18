@@ -32,7 +32,7 @@ META_DIR="${META_DIR:-/build/tiersqlfs-meta}"
 TOOLS_DIR="${TOOLS_DIR:-/usr/local/bin}"
 LISTEN_PORT="${LISTEN_PORT:-18080}"
 PRELOAD_LIMIT="${PRELOAD_LIMIT:-0}"
-HTTP_CACHE_MAX_MB="${HTTP_CACHE_MAX_MB:-16384}"
+HTTP_CACHE_MAX_MB="${HTTP_CACHE_MAX_MB:-2048}"
 T3_CACHE_MAX_MB="${T3_CACHE_MAX_MB:-24576}"
 
 BASE_URL="https://github.com/${GITHUB_REPO}/releases/download/${SNAPSHOT_TAG}"
@@ -41,6 +41,9 @@ mkdir -p "$MOUNT_DIR" "$OUT_RW_DIR" "$KEYS_RW_DIR" "$HTTP_CACHE_DIR" "$T3_CACHE_
 
 echo "=== [1/4] Downloading meta.db.zst + manifest.json from $SNAPSHOT_TAG ==="
 curl -fsSL "$BASE_URL/manifest.json" -o "$META_DIR/manifest.json"
+if [ -n "${MANIFEST_SHA256:-}" ]; then
+  echo "${MANIFEST_SHA256}  ${META_DIR}/manifest.json" | sha256sum -c -
+fi
 curl -fsSL "$BASE_URL/meta.db.zst" -o "$META_DIR/meta.db.zst"
 zstd -d -f "$META_DIR/meta.db.zst" -o "$META_DIR/meta.db"
 rm -f "$META_DIR/meta.db.zst"
@@ -93,29 +96,11 @@ BLOBD_CMD=(
   --threads 16
 )
 
-USE_TOKEN=0
-if [ -n "${GITHUB_TOKEN:-}" ]; then
-  PROBE_CODE="$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer ${GITHUB_TOKEN}" "$BASE_URL/manifest.json" || echo 000)"
-  if [ "$PROBE_CODE" = "200" ] || [ "$PROBE_CODE" = "302" ]; then
-    BLOBD_CMD+=(--upstream-token-env GITHUB_TOKEN)
-    USE_TOKEN=1
-    echo "GITHUB_TOKEN probe succeeded (HTTP ${PROBE_CODE}); enabling --upstream-token-env GITHUB_TOKEN"
-  else
-    echo "GITHUB_TOKEN cross-repo probe returned HTTP ${PROBE_CODE}; falling back to anonymous CDN download"
-  fi
-fi
-
+# Public snapshot CDN download runs anonymously (no write GITHUB_TOKEN passed to root daemon).
 if command -v systemd-run >/dev/null 2>&1 && systemctl is-system-running >/dev/null 2>&1; then
-  if [ "$USE_TOKEN" -eq 1 ]; then
-    sudo --preserve-env=GITHUB_TOKEN systemd-run --unit=tiersqlfs-http-blobd \
-      -E GITHUB_TOKEN \
-      -p MemoryHigh=512M -p MemoryMax=1G -p OOMScoreAdjust=-500 \
-      "${BLOBD_CMD[@]}"
-  else
-    sudo systemd-run --unit=tiersqlfs-http-blobd \
-      -p MemoryHigh=512M -p MemoryMax=1G -p OOMScoreAdjust=-500 \
-      "${BLOBD_CMD[@]}"
-  fi
+  sudo systemd-run --unit=tiersqlfs-http-blobd \
+    -p MemoryHigh=512M -p MemoryMax=1G -p OOMScoreAdjust=-500 \
+    "${BLOBD_CMD[@]}"
 else
   nohup "${BLOBD_CMD[@]}" > "$META_DIR/http-blobd.log" 2>&1 </dev/null &
   echo $! > "$META_DIR/http-blobd.pid"

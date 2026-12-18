@@ -4,6 +4,10 @@ set -euo pipefail
 # Persist & restore Phase 1 (m nothing / soong_build + ckati) /build/out graph
 # via GitHub Release assets (auto-split into <=1.8 GiB chunks, PAX nanosecond mtimes).
 #
+# - restore uses anonymous public curl (zero GITHUB_TOKEN needed inside build steps)
+# - save runs fail-closed private key scan before publishing
+# - key formula is kept stable (compatible with existing phase1-graph-b0cb5cdca02f)
+#
 # Subcommands:
 #   pin-mtimes <patches_dir> <keys_dir> [epoch]
 #   key        <patches_dir> <keys_dir>
@@ -13,6 +17,7 @@ set -euo pipefail
 CMD="${1:?usage: $0 <pin-mtimes|key|restore|save> ...}"
 shift
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CHUNK_BYTES=1932735283 # 1.8 GiB (under GitHub 2 GiB single-asset limit)
 
 case "$CMD" in
@@ -71,30 +76,39 @@ case "$CMD" in
     KEY="${3:?key required}"
     OUT_DIR="${4:?out_dir required}"
 
+    BASE_URL="https://github.com/${REPO}/releases/download/${TAG}"
     PREFIX="phase1-graph-${KEY}"
     MANIFEST="${PREFIX}.manifest.txt"
     WORK="$(mktemp -d /tmp/phase1-restore.XXXXXX)"
     trap 'rm -rf "$WORK"' EXIT
 
-    if ! gh release download "$TAG" -R "$REPO" -p "$MANIFEST" -D "$WORK" >/dev/null 2>&1; then
+    if ! curl -fsSL --retry 3 --retry-delay 2 "$BASE_URL/$MANIFEST" -o "$WORK/$MANIFEST" 2>/dev/null; then
       echo "[phase1-graph] No cached graph for key=${KEY} in ${REPO}@${TAG} (cache miss)"
       exit 2
     fi
 
-    echo "[phase1-graph] Cache HIT for key=${KEY} in ${REPO}@${TAG}; downloading chunk(s)..."
-    dl_ok=0
-    for attempt in 1 2 3; do
-      if gh release download "$TAG" -R "$REPO" -p "${PREFIX}.tar.zst.part-*" -D "$WORK" --clobber; then
-        dl_ok=1
-        break
-      fi
-      echo "[phase1-graph] Download failed (attempt $attempt/3); retrying in $((attempt * 5))s..."
-      sleep $((attempt * 5))
-    done
-    if [ "$dl_ok" -ne 1 ]; then
-      echo "[phase1-graph] ERROR: failed to download graph chunk(s) after 3 attempts" >&2
-      exit 1
+    mapfile -t PARTS < <(awk '{print $2}' "$WORK/$MANIFEST" | grep -E "^${PREFIX}\.tar\.zst\.part-[0-9]+$" || true)
+    if [ "${#PARTS[@]}" -eq 0 ]; then
+      echo "[phase1-graph] Invalid/empty manifest for key=${KEY} (treating as cache miss)"
+      exit 2
     fi
+
+    echo "[phase1-graph] Cache HIT for key=${KEY} in ${REPO}@${TAG}; downloading ${#PARTS[@]} chunk(s)..."
+    for part in "${PARTS[@]}"; do
+      dl_ok=0
+      for attempt in 1 2 3; do
+        if curl -fsSL --retry 3 --retry-delay 2 "$BASE_URL/$part" -o "$WORK/$part"; then
+          dl_ok=1
+          break
+        fi
+        echo "[phase1-graph] Download failed for $part (attempt $attempt/3); retrying in $((attempt * 5))s..."
+        sleep $((attempt * 5))
+      done
+      if [ "$dl_ok" -ne 1 ]; then
+        echo "[phase1-graph] ERROR: failed to download $part after 3 attempts" >&2
+        exit 1
+      fi
+    done
 
     (cd "$WORK" && sha256sum -c "$MANIFEST")
     mkdir -p "$OUT_DIR"
@@ -105,6 +119,7 @@ case "$CMD" in
     ;;
 
   save)
+    : "${GITHUB_TOKEN:?GITHUB_TOKEN is required for save}"
     REPO="${1:?repo required}"
     TAG="${2:?release_tag required}"
     KEY="${3:?key required}"
@@ -115,18 +130,9 @@ case "$CMD" in
       exit 1
     fi
 
-    echo "[phase1-graph] Security scan: verifying zero private key material in $OUT_DIR..."
-    PK8_HITS="$(find "$OUT_DIR" -name '*.pk8' 2>/dev/null || true)"
-    if [ -n "$PK8_HITS" ]; then
-      echo "[phase1-graph] SECURITY ABORT: found .pk8 file(s) in $OUT_DIR:" >&2
-      echo "$PK8_HITS" >&2
-      exit 1
-    fi
-    if grep -rnI 'BEGIN .*PRIVATE KEY' "$OUT_DIR" >/dev/null 2>&1; then
-      echo "[phase1-graph] SECURITY ABORT: found PRIVATE KEY header in $OUT_DIR!" >&2
-      exit 1
-    fi
-    echo "[phase1-graph] Security scan PASSED (zero .pk8 / PRIVATE KEY material)."
+    # Fail-closed private key scan (case-insensitive .pk8, symlinks, PEM/PKCS#8 DER, ref key hash match)
+    chmod +x "$SCRIPT_DIR/scan-private-keys.sh"
+    "$SCRIPT_DIR/scan-private-keys.sh" "$OUT_DIR" /build/keys
 
     PREFIX="phase1-graph-${KEY}"
     MANIFEST="${PREFIX}.manifest.txt"

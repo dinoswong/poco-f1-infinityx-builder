@@ -2,26 +2,35 @@
 
 GitHub Actions cloud build pipeline for **Project Infinity-X (Android 17, GApps)** targeting **Xiaomi POCO F1 (`beryllium`)** with Retrofit Dynamic Partitions and FBE v2 (`aes-256-xts:aes-256-cts:v2`).
 
-## Files
-- [`manifests/beryllium.xml`](manifests/beryllium.xml): Local manifest referencing `PocoF1-Resources` device, vendor, 4.19 kernel (`17.0`), and `hardware_xiaomi` (`17.0`) trees.
-- [`.github/workflows/build-infinityx.yml`](.github/workflows/build-infinityx.yml): Manual (`workflow_dispatch`) build pipeline with disk cleanup, 24 GB swap, JVM memory cap, automatic `infinity_beryllium` rebranding, optional private signing keys, cert manifest export, and GitHub Releases upload.
+## Architecture & Files
+- [`manifests/beryllium.xml`](manifests/beryllium.xml): Local manifest referencing matched Android 17 / Kernel 4.19 `Pruthvik007` device (`infinity-17`), vendor (`lineage-23.2`), kernel (`17.0`), `hardware/xiaomi` (`lineage-24.0`), MIUI Camera, and Sony Dolby trees.
+- [`.github/workflows/build-infinityx.yml`](.github/workflows/build-infinityx.yml): Manual (`workflow_dispatch`) single-concurrency build pipeline featuring:
+  - **TierSQLFS RO Source Offload** (`scripts/tiersqlfs-mount-build.sh`): Mounts immutable 2.09M-entry Android 17 source snapshot (`dinoswong/poco-f1-infinityx-source@src-a17-f9f1af981f8c`) read-only via pinned SHA-256 `tiersqlfs-tools-v1`, 24 GiB local `t3-cache` + 2 GiB fallback `http-cache`, skipping ~22 min `repo sync` and freeing >90 GiB on `/build`.
+  - **Phase 1 Soong/Kati Graph Cache** (`scripts/phase1-graph-release.sh`): Persists and restores `/build/out` after `m nothing` (`soong-graph-beryllium-a17`), verified with `SOONG_ENFORCE_NO_REANALYSIS=true` in Run #15 (`50067173330`, 45s `m nothing`).
+  - **Atomic Rolling 20 GiB `ccache`** (`scripts/ccache-release.sh`): Generation-versioned 1.8 GiB streaming chunks in `ccache-beryllium-a17` with atomic manifest switch, previous-generation rollback fallback, and monotonic shrink protection (Run #16 `50118684761` recorded 72.32% hit rate across 42,201 calls up to 52% progress).
+  - **Memory & Swap Tuning**: `zswap` (`zstd`, `max_pool_percent=40`) + `36G` raw `/swapfile` directly on `/` + `SetGCPercent(60)` / `SetMemoryLimit(36GiB)` in `soong_build/main.go` + `_JAVA_OPTIONS="-Xmx4g"` + `-j4` Phase 2 compilation + 5h15m wall-clock soft timeout (`exit 124`).
+  - **B+C Android Trimming** (`scripts/trim-android.sh`): Keeps `en_US zh_HK zh_TW zh_CN th_TH`, Core GMS, 32-bit, Dolby, and MIUI Camera while dropping unused compiled ROM apps and heavy Pixel AI GApps.
+  - **Security Hardening** (`scripts/scan-private-keys.sh`): `persist-credentials: false`, zero `GITHUB_TOKEN` in build steps, pinned SHA-256 tools tarball & manifest verification, and fail-closed private key scanning (`.pk8` / PEM / PKCS#8 DER / exact key SHA-256 match) before uploading `phase1-graph`, `ccache`, or ROM releases.
 
-## Signing Keys Architecture
-To dirty-flash all future monthly security patch builds without wiping `/data` (while preserving all 68 official Infinity-X core + APEX override RSA keys, which exceed GitHub's 48 KB single-secret limit):
+## Signing Keys Architecture (Mandatory)
+To dirty-flash all future monthly security patch builds without wiping `/data`, all **65** official Project Infinity-X private RSA keys (`keys.mk`, `Android.bp`, `BUILD.bazel`, **10×** 2048-bit core keys, **55×** 4096-bit APEX override keys) are required:
 
-- All 68 private keys (`keys.mk`, `Android.bp`, `BUILD.bazel`, 10x 2048-bit core keys, 58x 4096-bit APEX override keys) are stored in the private repository **`dinoswong/poco-f1-signing-keys`**.
-- This public builder accesses them exclusively via a **read-only SSH Deploy Key** stored in the encrypted Actions Secret **`SIGNING_KEYS_DEPLOY_KEY`**.
-- Never commit private keys into this public repository.
+- Stored exclusively in the private repository **`dinoswong/poco-f1-signing-keys`**.
+- Accessed via a **read-only SSH Deploy Key** stored in the encrypted Actions Secret **`SIGNING_KEYS_DEPLOY_KEY`** (mandatory — builds fail fast if unset).
+- Never commit private keys or device `/data/system/packages.xml` into this public repository.
 
 ## Running a Build
 Go to **Actions → Build Infinity-X (POCO F1 beryllium) → Run workflow** and confirm inputs:
 - `rom_branch`: `17`
-- `with_gapps`: `true` (must match an existing GApps installation if migrating without reset)
+- `with_gapps`: `true` (must match existing GApps installation if migrating without reset)
 - `build_type`: `userdebug` (or `user`)
-- `jobs`: `2` (recommended on 16 GB GitHub runners to avoid linker/R8 OOM)
+- `trim_android`: `true`
+- `jobs`: `4`
+- `ccache_size_gb`: `20`
+- `source_snapshot_repo`: `dinoswong/poco-f1-infinityx-source`
+- `source_snapshot_tag`: `src-a17-f9f1af981f8c`
+- `tools_tag`: `tiersqlfs-tools-v1`
+- `build_target`: `bacon` (or `nothing` with `enforce_no_reanalysis=true` for cache-hit verification)
 
-## Notes on Standard GitHub Runner Disk & RAM Limits
-- Free GitHub runners provide **4 vCPU / 16 GB RAM** and limited root disk space (expanded to ~65–75 GB after cleanup, plus `/mnt` ephemeral SSD).
-- The workflow allocates a 24 GB swapfile, caps `_JAVA_OPTIONS="-Xmx4g"`, runs shallow `--depth=1` sync, and prunes `.repo` git objects if free space gets tight before `m bacon`.
-- **Persistent `ccache`**: Enabled with a `6G` compressed cap (fits within GitHub's 10 GB repo cache limit) via `actions/cache/restore@v4` + `if: always()` `actions/cache/save@v4`. `m bacon` runs under a `290m` soft timeout so even if a cold build approaches the 6-hour limit or hits a mid-build error, compiled objects are still saved for the next retry.
-- Build outputs (`Project_Infinity-X-*.zip`, `boot.img`, and `build-certs.txt`) are uploaded to **GitHub Releases** automatically using the built-in `GITHUB_TOKEN`.
+## Build Outputs
+Successful `bacon` builds upload `Project_Infinity-X-*.zip`, `boot.img`, and `build-certs.txt` to **GitHub Releases** (`beryllium-a17-<run_id>`) after passing the fail-closed private key scan.

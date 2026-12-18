@@ -67,6 +67,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: infinityx-beryllium-${{ inputs.rom_branch }}
+  cancel-in-progress: false
+
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -75,6 +79,8 @@ jobs:
     steps:
       - name: Checkout builder repo
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Record wall-clock job start
         run: |
@@ -93,6 +99,14 @@ jobs:
           if [ -n "${{ inputs.source_snapshot_tag }}" ]; then
             TOOLS_URL="https://github.com/${{ inputs.source_snapshot_repo }}/releases/download/${{ inputs.tools_tag }}/tiersqlfs-offload-ubuntu2404-x86_64.tar.zst"
             curl -fsSL "$TOOLS_URL" -o /tmp/tiersqlfs-tools.tar.zst
+            # Pin expected SHA-256 for immutable verification before root extraction into /usr/local/bin
+            if [ "${{ inputs.tools_tag }}" = "tiersqlfs-tools-v1" ]; then
+              EXPECTED_TOOLS_SHA256="0078235ab8b1e489eb396b55f02b18e86b8a8dcbc83730ea85b670e2dc8497a9"
+              echo "${EXPECTED_TOOLS_SHA256}  /tmp/tiersqlfs-tools.tar.zst" | sha256sum -c -
+            else
+              echo "::error::Refusing to extract unpinned tools_tag='${{ inputs.tools_tag }}' without hardcoded SHA-256 in workflow."
+              exit 1
+            fi
             sudo tar --zstd -xf /tmp/tiersqlfs-tools.tar.zst -C /usr/local/bin/
             sudo chmod 0755 /usr/local/bin/tiersqlfs-http-blobd /usr/local/bin/tiersqlfs-ctl /usr/local/bin/tiersqlfs-mount
             rm -f /tmp/tiersqlfs-tools.tar.zst
@@ -226,12 +240,12 @@ jobs:
       - name: Mount TierSQLFS RO source snapshot (skips repo sync)
         if: inputs.source_snapshot_tag != ''
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPO: ${{ inputs.source_snapshot_repo }}
           SNAPSHOT_TAG: ${{ inputs.source_snapshot_tag }}
           MOUNT_DIR: /build/rom
           OUT_RW_DIR: /build/out
           KEYS_RW_DIR: /build/keys
+          MANIFEST_SHA256: ${{ inputs.source_snapshot_tag == 'src-a17-f9f1af981f8c' && 'a84dc11a70f41eecc3f41d63d2b5f9e011ccc5e55309ce7a244ce84269ed2e18' || '' }}
         run: |
           chmod +x "$GITHUB_WORKSPACE/scripts/tiersqlfs-mount-build.sh"
           "$GITHUB_WORKSPACE/scripts/tiersqlfs-mount-build.sh"
@@ -388,12 +402,16 @@ jobs:
           rsync -a --delete "$TMP_CLONE/" "$BUILD_DIR/vendor/infinity-priv/keys/"
           echo "Private signing keys cloned: $(ls -1 "$BUILD_DIR/vendor/infinity-priv/keys"/*.pk8 | wc -l) .pk8 files"
 
-      - name: Configure ccache & build ROM (two-phase dynamic swap)
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Phase 1 — Configure ccache, restore Soong/Kati graph & run m nothing
         run: |
           set -euo pipefail
           cd "$BUILD_DIR"
+
+          # Verify zero GitHub write tokens leaked into build step environment
+          if env | grep -qiE '^(GH_TOKEN|GITHUB_TOKEN)='; then
+            echo "::error::SECURITY ABORT: write token present in build step environment!"
+            exit 1
+          fi
 
           # Protect GitHub Actions Runner from OOM killer
           for pid in $(pgrep -f 'Runner\.(Listener|Worker)' 2>/dev/null || true); do
@@ -420,7 +438,7 @@ jobs:
           export BUILD_USERNAME="dinoswong"
           export BUILD_HOSTNAME="github-actions"
 
-          # Phase 1 Soong/Kati graph cache (RO TierSQLFS mode): pin mtimes & restore BEFORE lunch
+          # Phase 1 Soong/Kati graph cache (RO TierSQLFS mode): pin mtimes & restore BEFORE lunch (anonymous curl, no token)
           PHASE1_GRAPH_TAG="soong-graph-beryllium-a${{ inputs.rom_branch }}"
           PHASE1_KEY=""
           PHASE1_HIT=0
@@ -445,6 +463,16 @@ jobs:
               [ "$rc" -eq 2 ] || exit "$rc"
             fi
           fi
+
+          # Fail-fast when enforce_no_reanalysis=true is explicitly requested but no cached graph was restored
+          if [ "${{ inputs.enforce_no_reanalysis }}" = "true" ] && [ "$PHASE1_HIT" -ne 1 ]; then
+            echo "::error::enforce_no_reanalysis=true requested, but Phase 1 graph cache missed (key=${PHASE1_KEY:-none}, snapshot='${{ inputs.source_snapshot_tag }}'). Refusing to run uncached m nothing."
+            exit 1
+          fi
+
+          echo "PHASE1_GRAPH_TAG=${PHASE1_GRAPH_TAG}" >> "$GITHUB_ENV"
+          echo "PHASE1_KEY=${PHASE1_KEY}" >> "$GITHUB_ENV"
+          echo "PHASE1_HIT=${PHASE1_HIT}" >> "$GITHUB_ENV"
 
           # Background telemetry logger (every 60s)
           (while true; do
@@ -472,12 +500,30 @@ jobs:
           sudo swapon /swapfile
           free -h
 
-          if [ "${{ inputs.enforce_no_reanalysis }}" = "true" ] && [ "$PHASE1_HIT" -eq 1 ]; then
-            echo "=== Enforcing SOONG_ENFORCE_NO_REANALYSIS=true against cached Phase 1 graph ==="
-            SOONG_ENFORCE_NO_REANALYSIS=true m nothing -j2
-          else
-            m nothing -j2
+          # Guard Phase 1 with wall-clock soft timeout (5h15m cap) so a stalled Phase 1 never triggers 360m hard kill
+          P1_NOW=$(date +%s)
+          P1_REMAINING=$(( 18900 - (P1_NOW - JOB_START_EPOCH) ))
+          if [ "$P1_REMAINING" -lt 300 ]; then
+            echo "::warning::Less than 5m remaining before 5h15m wall-clock cap; skipping m nothing."
+            exit 124
           fi
+
+          set +e
+          if [ "${{ inputs.enforce_no_reanalysis }}" = "true" ]; then
+            echo "=== Enforcing SOONG_ENFORCE_NO_REANALYSIS=true against cached Phase 1 graph ==="
+            SOONG_ENFORCE_NO_REANALYSIS=true timeout --signal=TERM --kill-after=60 "${P1_REMAINING}s" m nothing -j2
+            p1_rc=$?
+          else
+            timeout --signal=TERM --kill-after=60 "${P1_REMAINING}s" m nothing -j2
+            p1_rc=$?
+          fi
+          set -e
+          if [ "$p1_rc" -eq 124 ]; then
+            echo "::warning::Phase 1 reached 5h15m wall-clock soft timeout."
+            exit 124
+          fi
+          [ "$p1_rc" -eq 0 ] || exit "$p1_rc"
+
           echo "=== Phase 1 (m nothing / soong_build) PASSED! (cache_hit=${PHASE1_HIT}) ==="
           if [ -f "$BUILD_DIR/out/soong/soong.environment.used.build" ]; then
             echo "=== soong.environment.used.build ==="
@@ -489,21 +535,53 @@ jobs:
 
           if [ "${{ inputs.build_target }}" = "nothing" ]; then
             sudo swapoff /swapfile && sudo rm -f /swapfile
-            if [ -n "$PHASE1_KEY" ] && [ "$PHASE1_HIT" -eq 0 ]; then
-              "$GITHUB_WORKSPACE/scripts/phase1-graph-release.sh" save \
-                "${GITHUB_REPOSITORY}" "${PHASE1_GRAPH_TAG}" "${PHASE1_KEY}" /build/out
-            else
-              echo "[phase1-graph] Skipping upload (cache_hit=${PHASE1_HIT}, key=${PHASE1_KEY:-none})."
-            fi
-            echo "build_target=nothing requested; stopping cleanly after Phase 1."
-            exit 0
           fi
 
-          # On full bacon build with RO offload, also persist newly generated Phase 1 graph on cache miss
-          if [ -n "$PHASE1_KEY" ] && [ "$PHASE1_HIT" -eq 0 ]; then
-            "$GITHUB_WORKSPACE/scripts/phase1-graph-release.sh" save \
-              "${GITHUB_REPOSITORY}" "${PHASE1_GRAPH_TAG}" "${PHASE1_KEY}" /build/out
+      - name: Save Phase 1 Soong/Kati graph to GitHub Release (on cache miss only)
+        if: env.PHASE1_KEY != '' && env.PHASE1_HIT == '0'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          chmod +x "$GITHUB_WORKSPACE/scripts/phase1-graph-release.sh"
+          "$GITHUB_WORKSPACE/scripts/phase1-graph-release.sh" save \
+            "${GITHUB_REPOSITORY}" "${PHASE1_GRAPH_TAG}" "${PHASE1_KEY}" /build/out
+
+      - name: Phase 2 — Build ROM (m bacon, dynamic swap & 5h15m soft timeout)
+        if: inputs.build_target == 'bacon'
+        run: |
+          set -euo pipefail
+          cd "$BUILD_DIR"
+
+          # Verify zero GitHub write tokens leaked into build step environment
+          if env | grep -qiE '^(GH_TOKEN|GITHUB_TOKEN)='; then
+            echo "::error::SECURITY ABORT: write token present in Phase 2 build step environment!"
+            exit 1
           fi
+
+          export _JAVA_OPTIONS="-Xmx4g"
+          export SOONG_NINJA=ninja
+          export ALLOW_MISSING_DEPENDENCIES=true
+          if [ "${{ inputs.trim_android }}" = "true" ]; then
+            export SKIP_ABI_CHECKS=true
+          fi
+
+          # Background telemetry logger (every 60s)
+          (while true; do
+            sleep 60
+            echo "=== [$(date -u +%H:%M:%S)] MEM/SWAP/DISK ==="
+            free -m | awk '/Mem|Swap/{printf "%s total=%sM used=%sM free=%sM avail=%sM\n",$1,$2,$3,$4,$7}'
+            df -h / /build | tail -n +2
+          done) &
+          MON_PID=$!
+          trap 'kill "$MON_PID" 2>/dev/null || true' EXIT
+
+          set +u
+          source build/envsetup.sh
+          export BUILD_USERNAME="dinoswong"
+          export BUILD_HOSTNAME="github-actions"
+          lunch "infinity_beryllium-${{ inputs.build_type }}"
+          set -u
 
           # Phase 2 swap sizing for -j4 safety (Run #9 hit 11.4GiB swap at -j2):
           # - TierSQLFS offload mode: source is off-disk -> keep full 36G /swapfile (zero shrink overhead)
@@ -594,6 +672,8 @@ jobs:
             fi
           ) > "$GITHUB_WORKSPACE/release-assets/build-certs.txt"
           ls -lh "$GITHUB_WORKSPACE/release-assets"
+          chmod +x "$GITHUB_WORKSPACE/scripts/scan-private-keys.sh"
+          "$GITHUB_WORKSPACE/scripts/scan-private-keys.sh" "$GITHUB_WORKSPACE/release-assets" /build/keys
 
       - name: Upload ROM to GitHub Releases
         if: inputs.build_target == 'bacon'
