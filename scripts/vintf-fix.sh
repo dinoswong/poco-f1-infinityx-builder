@@ -52,25 +52,100 @@ PY
     echo "Patched $vintf_rel: target-level 6 -> 7"
   done <<< "$vintf_manifests"
 fi
-# Locate device framework compatibility matrix: BoardConfig value
-# first, then filename search under device/xiaomi, then Lineage
-# product matrix fallback. Never invent a BoardConfig variable.
-vintf_matrix=""
-vintf_bc_vals="$(grep -rh 'DEVICE_FRAMEWORK_COMPATIBILITY_MATRIX_FILE' "$BUILD_DIR/device/xiaomi" --include='BoardConfig*.mk' 2>/dev/null | grep -oE '[A-Za-z0-9_./$(){}-]+\.xml' || true)"
-for vintf_cand in $vintf_bc_vals; do
-  vintf_try="${vintf_cand##*)/}"
-  vintf_try="${vintf_try#./}"
-  if [ -f "$BUILD_DIR/$vintf_try" ]; then vintf_matrix="$BUILD_DIR/$vintf_try"; break; fi
-  vintf_found="$(find "$BUILD_DIR/device/xiaomi" -name "$(basename "$vintf_try")" -type f 2>/dev/null | head -n 1)"
-  if [ -n "$vintf_found" ]; then vintf_matrix="$vintf_found"; break; fi
-done
+# Locate device framework compatibility matrix: parse BoardConfig
+# assignments properly (Run #30: value was on a backslash-continued
+# line, single-line grep missed it; filename fallback also missed).
+# Join continuations, handle :=/+=/=, multiple files, expand
+# $(COMMON_PATH)/$(DEVICE_PATH)/$(LOCAL_PATH)/generic vars from
+# BoardConfig assignments. Then filename fallback. Never invent a
+# BoardConfig variable.
+vintf_matrix="$(python3 - "$BUILD_DIR" <<'PYEOF'
+import os, re, sys
+build = sys.argv[1]
+bc_files = []
+for dp, dns, fns in os.walk(os.path.join(build, "device/xiaomi")):
+    dns[:] = [d for d in dns if d != ".git"]
+    for fn in fns:
+        if fn.startswith("BoardConfig") and fn.endswith(".mk"):
+            bc_files.append(os.path.join(dp, fn))
+assign_re = re.compile(r'^\s*([A-Za-z_][A-Za-z0-9_]*)\s*(\+?=|:=|\?=)\s*(.*)$')
+joined = {}
+vars_ = {}
+for f in sorted(bc_files):
+    logical = []
+    buf = ""
+    for line in open(f, errors="replace").read().splitlines():
+        stripped = line.rstrip()
+        if stripped.endswith("\\"):
+            buf += stripped[:-1] + " "
+            continue
+        buf += line
+        logical.append(buf)
+        buf = ""
+    if buf:
+        logical.append(buf)
+    joined[f] = logical
+    for line in logical:
+        m = assign_re.match(line.split("#", 1)[0])
+        if m:
+            name, op, val = m.groups()
+            val = val.strip()
+            if op == "+=" and name in vars_:
+                vars_[name] = vars_[name] + " " + val
+            elif op != "?=" or name not in vars_:
+                vars_[name] = val
+vars_.setdefault("COMMON_PATH", "device/xiaomi/sdm845-common")
+vars_.setdefault("DEVICE_PATH", "device/xiaomi/beryllium")
+
+def expand(val, bc_file):
+    for _ in range(10):
+        def repl(m):
+            name = m.group(1)
+            if name == "LOCAL_PATH":
+                return os.path.relpath(os.path.dirname(bc_file), build)
+            return vars_.get(name, m.group(0))
+        new = re.sub(r'\$\(([A-Za-z_][A-Za-z0-9_]*)\)', repl, val)
+        if new == val:
+            break
+        val = new
+    return val
+
+candidates = []
+for f in sorted(bc_files):
+    for line in joined[f]:
+        m = assign_re.match(line.split("#", 1)[0])
+        if m and m.group(1) == "DEVICE_FRAMEWORK_COMPATIBILITY_MATRIX_FILE":
+            val = expand(m.group(3).strip(), f)
+            print("BoardConfig matrix assignment %s: %s" % (os.path.relpath(f, build), val), file=sys.stderr)
+            for tok in val.split():
+                if tok.endswith(".xml"):
+                    candidates.append(tok)
+for cand in candidates:
+    paths = [cand] if os.path.isabs(cand) else [os.path.join(build, cand)]
+    for base in ("device/xiaomi", "hardware/xiaomi"):
+        for dp, dns, fns in os.walk(os.path.join(build, base)):
+            if os.path.basename(cand) in fns:
+                paths.append(os.path.join(dp, os.path.basename(cand)))
+    for p in paths:
+        print("matrix candidate: %s exists=%s" % (p, os.path.exists(p)), file=sys.stderr)
+        if os.path.exists(p):
+            print(os.path.realpath(p))
+            sys.exit(0)
+PYEOF
+)"
 if [ -z "$vintf_matrix" ]; then
-  vintf_matrix="$(find "$BUILD_DIR/device/xiaomi" -iname '*compatibility_matrix*.xml' -type f 2>/dev/null | head -n 1)"
-fi
-if [ -z "$vintf_matrix" ]; then
-  for vintf_root in vendor/lineage device/lineage vendor/infinity; do
+  # Fallback: any *matrix*.xml (incl. symlinks) containing a
+  # compatibility-matrix root, device tree first, then Lineage.
+  for vintf_root in device/xiaomi hardware/xiaomi vendor/lineage device/lineage vendor/infinity; do
     if [ -d "$BUILD_DIR/$vintf_root" ]; then
-      vintf_matrix="$(find "$BUILD_DIR/$vintf_root" -iname '*compatibility_matrix*.xml' -type f 2>/dev/null | head -n 1)"
+      vintf_cands="$(find "$BUILD_DIR/$vintf_root" -iname '*matrix*.xml' 2>/dev/null || true)"
+      while IFS= read -r vintf_cand; do
+        [ -n "$vintf_cand" ] || continue
+        if grep -q '</compatibility-matrix>' "$vintf_cand" 2>/dev/null; then
+          vintf_matrix="$(readlink -f "$vintf_cand")"
+          break
+        fi
+      done <<< "$vintf_cands"
       [ -n "$vintf_matrix" ] && break
     fi
   done
