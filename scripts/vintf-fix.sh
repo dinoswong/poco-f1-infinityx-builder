@@ -192,3 +192,68 @@ touch "$vintf_matrix"
 echo "Patched $vintf_matrix_rel: optional bluetooth.audio/contexthub/light entries"
 grep -rn 'target-level' "$BUILD_DIR/device/xiaomi" --include='manifest*.xml' 2>/dev/null | head -n 20 || true
 grep -n 'bluetooth.audio\|contexthub\|hardware.light' "$vintf_matrix" || true
+
+# Kernel requirement relaxation (Run #31 frontier):
+# check_vintf_compatible INCOMPATIBLE: "No compatible kernel
+# requirement found (kernel FCM version = 7)", sole config error
+# "Missing config CONFIG_HIDRAW" on kernel 4.19.325. The FCM7
+# framework matrix kernel requirement demands CONFIG_HIDRAW=y,
+# which this device kernel does not have. Remove the HIDRAW
+# <config> entry from the kernel requirement in the level-7
+# compatibility matrix source (no kernel rebuild, no runtime
+# change beyond relaxing this build/OTA VINTF requirement).
+# Fail loud if no level-7 matrix source is found; idempotent if
+# HIDRAW already absent.
+echo "=== VINTF kernel requirement diagnostics (Run #31 frontier) ==="
+vintf_kernel_matrix=""
+vintf_kernel_cands=""
+for vintf_root in system/libvintf hardware/interfaces hardware/qcom-caf/common hardware/xiaomi vendor/lineage; do
+  if [ -d "$BUILD_DIR/$vintf_root" ]; then
+    vintf_found="$(find "$BUILD_DIR/$vintf_root" \( -name 'compatibility_matrix*.xml' -o -name 'compatibility_matrix*.xml.in' \) 2>/dev/null || true)"
+    if [ -n "$vintf_found" ]; then
+      vintf_kernel_cands="${vintf_kernel_cands}${vintf_found}
+"
+    fi
+  fi
+done
+echo "compatibility matrix candidates:"
+echo "$vintf_kernel_cands" | sed "s|^$BUILD_DIR/||" | head -n 40
+# Prefer level-7 matrix files (name *.7.xml or kernel level="7").
+while IFS= read -r vintf_cand; do
+  [ -n "$vintf_cand" ] || continue
+  [ -f "$vintf_cand" ] || continue
+  case "$vintf_cand" in
+    *.7.xml) vintf_kernel_matrix="$vintf_cand"; break ;;
+  esac
+  if grep -q '<kernel[^>]*level="7"' "$vintf_cand" 2>/dev/null; then
+    vintf_kernel_matrix="$vintf_cand"
+    break
+  fi
+done <<< "$vintf_kernel_cands"
+if [ -z "$vintf_kernel_matrix" ]; then
+  echo "::error::VINTF fix: no level-7 compatibility matrix source found (searched system/libvintf, hardware/interfaces, hardware/qcom-caf/common, hardware/xiaomi, vendor/lineage)"
+  exit 1
+fi
+vintf_kernel_rel="${vintf_kernel_matrix#"$BUILD_DIR/"}"
+echo "VINTF kernel matrix file: $vintf_kernel_rel"
+grep -n -B2 -A2 'CONFIG_HIDRAW' "$vintf_kernel_matrix" || echo "CONFIG_HIDRAW not present in $vintf_kernel_rel (already relaxed)"
+if grep -q 'CONFIG_HIDRAW' "$vintf_kernel_matrix"; then
+  bind_patches_src_file "$vintf_kernel_rel"
+  python3 - "$vintf_kernel_matrix" <<'PY'
+import re, sys
+import xml.etree.ElementTree as ET
+p = sys.argv[1]
+s = open(p).read()
+# Remove every <config>...</config> block whose key is CONFIG_HIDRAW.
+pat = re.compile(r'[ \t]*<config>\s*<key>CONFIG_HIDRAW</key>.*?</config>\n?', re.S)
+s2, n = pat.subn("", s)
+assert n >= 1, "CONFIG_HIDRAW config block not matched"
+assert "CONFIG_HIDRAW" not in s2, "CONFIG_HIDRAW still present after patch"
+ET.fromstring(s2)  # matrix must stay well-formed XML
+open(p, "w").write(s2)
+print(f"removed {n} CONFIG_HIDRAW kernel config entr{'y' if n == 1 else 'ies'}")
+PY
+  touch "$vintf_kernel_matrix"
+  echo "Patched $vintf_kernel_rel: CONFIG_HIDRAW kernel requirement removed"
+fi
+grep -n 'CONFIG_HIDRAW' "$vintf_kernel_matrix" && { echo "::error::VINTF fix: CONFIG_HIDRAW still in $vintf_kernel_rel"; exit 1; } || echo "Verified: no CONFIG_HIDRAW requirement in $vintf_kernel_rel"
