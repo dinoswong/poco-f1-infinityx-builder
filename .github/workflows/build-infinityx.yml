@@ -544,6 +544,63 @@ jobs:
             echo "Patched $bm_rel: repo manifest placeholder fallback when .repo absent"
           fi
 
+          # Patch XiaomiParts treble labeling (Run #26 frontier failure):
+          # check-selinux-treble-labeling FAILED at 11767/14707 (PHASE2_RC=1,
+          # remaining 14071 -> 2940): platform app XiaomiParts.apk
+          # (org.lineageos.settings) is assigned label xiaomiparts_app, which
+          # lacks the coredomain attribute (enforced BOARD_API_LEVEL >= 202604).
+          # The Run #25 build-manifest fix worked (no repeat). Add coredomain
+          # to the xiaomiparts_app type definition in platform (private/public)
+          # sepolicy; if it is only defined in vendor sepolicy (where the
+          # private coredomain attribute cannot be assigned), relabel the app
+          # to system_app in seapp_contexts instead. Edits go through
+          # /build/patches-src so PHASE1_KEY/out-ckpt stay valid; touch to now
+          # so ninja reruns sepolicy compile + treble test vs restored out/.
+          echo "=== xiaomiparts_app diagnostics (Run #26 frontier) ==="
+          xp_roots=""
+          for xp_root in device/xiaomi device/infinity vendor/infinity; do
+            if [ -d "$BUILD_DIR/$xp_root" ]; then
+              xp_roots="$xp_roots $BUILD_DIR/$xp_root"
+            fi
+          done
+          xp_plat_fixed=0
+          xp_vendor_def=0
+          if [ -n "$xp_roots" ]; then
+            grep -rn 'xiaomiparts_app' $xp_roots 2>/dev/null | head -n 40 || true
+            while IFS= read -r xp_file; do
+              [ -n "$xp_file" ] || continue
+              xp_rel="${xp_file#"$BUILD_DIR/"}"
+              case "$xp_rel" in
+                */sepolicy/vendor/*)
+                  xp_vendor_def=1
+                  echo "xiaomiparts_app defined in vendor sepolicy: $xp_rel"
+                  continue
+                  ;;
+              esac
+              if grep -qE 'typeattribute[[:space:]]+xiaomiparts_app[[:space:]]+coredomain|type[[:space:]]+xiaomiparts_app[^;]*coredomain' "$xp_file"; then
+                echo "$xp_rel already assigns coredomain to xiaomiparts_app"
+                xp_plat_fixed=1
+                continue
+              fi
+              bind_patches_src_file "$xp_rel"
+              printf '\ntypeattribute xiaomiparts_app coredomain;\n' >> "$xp_file"
+              touch "$xp_file"
+              xp_plat_fixed=1
+              echo "Patched $xp_rel: typeattribute xiaomiparts_app coredomain"
+            done < <(grep -rlE '^type xiaomiparts_app([,;[:space:]]|$)' $xp_roots 2>/dev/null || true)
+            if [ "$xp_plat_fixed" -eq 0 ]; then
+              echo "No platform sepolicy definition patched (vendor_def=$xp_vendor_def); relabelling XiaomiParts to system_app in seapp_contexts"
+              while IFS= read -r xp_file; do
+                [ -n "$xp_file" ] || continue
+                xp_rel="${xp_file#"$BUILD_DIR/"}"
+                bind_patches_src_file "$xp_rel"
+                sed_inplace 's/domain=xiaomiparts_app/domain=system_app/g' "$xp_file"
+                touch "$xp_file"
+                echo "Patched $xp_rel: domain=xiaomiparts_app -> domain=system_app"
+              done < <(grep -rl 'domain=xiaomiparts_app' $xp_roots 2>/dev/null || true)
+            fi
+          fi
+
           if [ "${{ inputs.trim_android }}" = "true" ]; then
             chmod +x "$GITHUB_WORKSPACE/scripts/trim-android.sh"
             IS_RO_OFFLOAD="$IS_RO_OFFLOAD" BUILD_DIR="$BUILD_DIR" "$GITHUB_WORKSPACE/scripts/trim-android.sh"
