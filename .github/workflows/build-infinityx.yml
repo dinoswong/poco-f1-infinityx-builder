@@ -509,6 +509,41 @@ jobs:
             echo "Patched vendor libheif dependency away (no vendor_available/namespace fix applied)"
           fi
 
+          # Patch build-manifest.xml repo dependency (Run #25 frontier failure):
+          # vendor/infinity/build/tasks/build-manifest_xml.mk runs
+          # `python3 .repo/repo/repo manifest -o - -r`, but the RO TierSQLFS
+          # source snapshot has no .repo (pruned before seeding), so ninja
+          # FAILED build-manifest.xml at 10590/24661 (PHASE2_RC=1) even though
+          # remaining dropped 24125 -> 14071 and ccache/out-ckpt saved fine.
+          # Wrap the repo invocation with a placeholder-manifest fallback when
+          # the repo tool is absent; real manifest is still used when present.
+          # Edit goes through /build/patches-src so PHASE1_KEY/out-ckpt stay
+          # valid; touch to now so Kati reanalyses (enforce_no_reanalysis=false)
+          # and ninja reruns the manifest rule against the restored out/.
+          bm_rel="vendor/infinity/build/tasks/build-manifest_xml.mk"
+          bm_file="$BUILD_DIR/$bm_rel"
+          echo "=== build-manifest diagnostics (Run #25 frontier) ==="
+          ls -ld "$BUILD_DIR/.repo" 2>/dev/null || echo ".repo absent in source tree"
+          grep -n 'repo' "$bm_file" 2>/dev/null | head -n 20 || echo "$bm_rel absent or no repo reference"
+          if [ -f "$bm_file" ] && [ ! -f "$BUILD_DIR/.repo/repo/repo" ] && grep -q '\.repo/repo/repo' "$bm_file"; then
+            bind_patches_src_file "$bm_rel"
+            python3 - "$bm_file" <<'PY'
+          import re
+          import sys
+          p = sys.argv[1]
+          s = open(p).read()
+          pat = re.compile(r"(REPO_TRACE=0\s+)?python3\s+\.repo/repo/repo\s+manifest\s+-o\s+-\s+-r")
+          repl = r"{ \1python3 .repo/repo/repo manifest -o - -r 2>/dev/null || echo '<manifest><!-- repo metadata unavailable in RO source snapshot --></manifest>'; }"
+          new, n = pat.subn(repl, s)
+          assert n >= 1, "build-manifest repo invocation not found"
+          open(p, "w").write(new)
+          print(f"Wrapped {n} repo manifest invocation(s) with placeholder fallback")
+          PY
+            touch "$bm_file"
+            grep -n 'repo' "$bm_file" | head -n 20
+            echo "Patched $bm_rel: repo manifest placeholder fallback when .repo absent"
+          fi
+
           if [ "${{ inputs.trim_android }}" = "true" ]; then
             chmod +x "$GITHUB_WORKSPACE/scripts/trim-android.sh"
             IS_RO_OFFLOAD="$IS_RO_OFFLOAD" BUILD_DIR="$BUILD_DIR" "$GITHUB_WORKSPACE/scripts/trim-android.sh"
