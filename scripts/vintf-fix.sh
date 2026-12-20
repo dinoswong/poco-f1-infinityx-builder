@@ -9,6 +9,14 @@ bind_patches_src_file() {
   if [ "${IS_RO_OFFLOAD:-0}" -eq 1 ]; then
     local dst="/build/patches-src/$rel"
     mkdir -p "$(dirname "$dst")"
+    # Earlier Configure patches (e.g. libheif) may already have
+    # bind-mounted this exact file from patches-src; cp onto itself
+    # fails under set -e (Run #34). Already-mounted = edit in place.
+    if [ -e "$dst" ] && [ "$BUILD_DIR/$rel" -ef "$dst" ]; then
+      echo "bind_patches_src_file: $rel already bind-mounted from patches-src; editing in place"
+      chmod u+w "$dst" || true
+      return 0
+    fi
     cp -a "$BUILD_DIR/$rel" "$dst"
     chmod u+w "$dst"
     sudo mount --bind "$dst" "$BUILD_DIR/$rel"
