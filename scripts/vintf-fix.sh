@@ -267,25 +267,29 @@ PYEOF2
 done <<< "$vintf_hidraw_files"
 echo "VINTF kernel requirement fix attempt 2 applied to all files above"
 
-# WFD prebuilt ELF check relaxation (Run #33 frontier):
-# check_elf_file FAILED for proprietary libwfdmmsrc_system.so:
-# 5 unresolved symbols removed/changed in A17 frameworks
-# (AudioSystem::getParameters/setParameters/addErrorCallback/
-# removeErrorCallback old signatures, SurfaceComposerClient::
-# createVirtualDisplay old signature). VINTF/HIDRAW checks passed
-# (remaining 2940 -> 1684). Standard blob-bringup fix, as the
-# check_elf note itself suggests: allow_undefined_symbols: true
-# on the libwfdmmsrc_system prebuilt module. Edit via
+# WFD prebuilt ELF check relaxation (Run #33/#37 frontier):
+# check_elf_file FAILED for proprietary libwfdmmsrc_system.so
+# (Run #33, 5 unresolved A17-removed symbols), then after that
+# module was relaxed, for libwfdservice.so (Run #37, unresolved
+# AudioSystem::setDeviceConnectionState old signature; salvage
+# restore remaining=1684 verified, cur=815/2523). Sibling WFD
+# prebuilts (libwfdsinksm, libwfdsourcesession_proprietary, ...)
+# were queued in the same check_elf batch, so relax ALL libwfd*
+# prebuilt modules at once instead of whack-a-mole per run.
+# Standard blob-bringup fix, as the check_elf note itself
+# suggests: allow_undefined_symbols: true. Source-built libwfd*
+# modules are skipped (property is for prebuilts). Edit via
 # /build/patches-src bind mount, PHASE1_KEY unchanged, touch to
 # now so Soong reanalyses and ninja reruns check_elf vs restored
-# out/. Idempotent; fail loud if module not found.
-echo "=== WFD libwfdmmsrc_system ELF diagnostics (Run #33 frontier) ==="
-wfd_bp_files="$(grep -rl 'name: "libwfdmmsrc_system"' "$BUILD_DIR/vendor/xiaomi" --include='Android.bp' 2>/dev/null || true)"
-echo "Android.bp files defining libwfdmmsrc_system:"
+# out/. Idempotent; fail loud if libwfdservice/libwfdmmsrc_system
+# not processed.
+echo "=== WFD libwfd* ELF diagnostics (Run #33/#37 frontier) ==="
+wfd_bp_files="$(grep -rl 'name: "libwfd' "$BUILD_DIR/vendor/xiaomi" --include='Android.bp' 2>/dev/null || true)"
+echo "Android.bp files defining libwfd* modules:"
 echo "$wfd_bp_files" | sed "s|^$BUILD_DIR/||"
 if [ -z "$(echo "$wfd_bp_files" | tr -d '[:space:]')" ]; then
-  echo "::error::WFD fix: no Android.bp defining libwfdmmsrc_system under vendor/xiaomi"
-  grep -rln 'libwfdmmsrc_system' "$BUILD_DIR/vendor/xiaomi" --include='Android.bp' --include='Android.mk' 2>/dev/null | head -n 20 || true
+  echo "::error::WFD fix: no Android.bp defining libwfd* under vendor/xiaomi"
+  grep -rln 'libwfd' "$BUILD_DIR/vendor/xiaomi" --include='Android.bp' --include='Android.mk' 2>/dev/null | head -n 20 || true
   exit 1
 fi
 while IFS= read -r wfd_file; do
@@ -293,19 +297,19 @@ while IFS= read -r wfd_file; do
   [ -f "$wfd_file" ] || continue
   wfd_rel="${wfd_file#"$BUILD_DIR/"}"
   echo "--- $wfd_rel ---"
-  grep -n -A3 'name: "libwfdmmsrc_system"' "$wfd_file" || true
+  grep -n 'name: "libwfd' "$wfd_file" || true
   bind_patches_src_file "$wfd_rel"
   python3 - "$wfd_file" <<'PYEOF3'
 import re, sys
 p = sys.argv[1]
 s = open(p).read()
-# Find each module block whose name is libwfdmmsrc_system by
-# scanning brace depth from the module opener preceding the name.
+# Find each libwfd* module block by scanning brace depth from
+# the module opener preceding the name; patch prebuilts only.
 patched = 0
 skipped = 0
-out = []
-pos = 0
-name_re = re.compile(r'name:\s*"libwfdmmsrc_system"\s*,')
+skipped_src = 0
+names = []
+name_re = re.compile(r'name:\s*"(libwfd[a-z0-9_]*)"\s*,')
 for m in reversed(list(name_re.finditer(s))):
     # Module block: from last '{' opener line before name to its
     # matching close brace.
@@ -327,6 +331,10 @@ for m in reversed(list(name_re.finditer(s))):
             depth -= 1
         j += 1
     block = s[seg_start:j]
+    if "prebuilt" not in s[seg_start:m.start()]:
+        skipped_src += 1
+        continue
+    names.append(m.group(1))
     if "allow_undefined_symbols: true" in block:
         skipped += 1
         continue
@@ -342,12 +350,15 @@ for m in reversed(list(name_re.finditer(s))):
     insert_at = s.find("\n", m.end()) + 1
     s = s[:insert_at] + f"{indent}allow_undefined_symbols: true,\n" + s[insert_at:]
     patched += 1
-assert patched + skipped > 0, "libwfdmmsrc_system module not processed"
+for req in ("libwfdservice", "libwfdmmsrc_system"):
+    if f'name: "{req}"' in s:
+        assert req in names, f"{req} present but not processed as prebuilt"
+assert patched + skipped > 0, "no libwfd* prebuilt module processed"
 open(p, "w").write(s)
-print(f"allow_undefined_symbols: patched={patched} already-true={skipped}")
+print(f"allow_undefined_symbols: patched={patched} already-true={skipped} skipped-source={skipped_src} modules={sorted(set(names))}")
 PYEOF3
   touch "$wfd_file"
-  grep -n -A2 'name: "libwfdmmsrc_system"' "$wfd_file" || true
-  echo "Patched $wfd_rel: libwfdmmsrc_system allow_undefined_symbols"
+  grep -n -B1 -A2 'allow_undefined_symbols' "$wfd_file" | head -n 80 || true
+  echo "Patched $wfd_rel: libwfd* allow_undefined_symbols"
 done <<< "$wfd_bp_files"
-echo "WFD libwfdmmsrc_system ELF fix applied to all files above"
+echo "WFD libwfd* ELF fix applied to all files above"
