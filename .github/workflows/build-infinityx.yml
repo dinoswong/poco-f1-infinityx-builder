@@ -876,7 +876,19 @@ jobs:
           # - TierSQLFS offload mode: source is off-disk -> keep full 36G /swapfile (zero shrink overhead)
           # - Plain repo sync mode: shrink 36G -> 24G for -j4 headroom while preserving ~52G for out/
           if [ -n "${{ inputs.source_snapshot_tag }}" ]; then
-            echo "=== Phase 2 (TierSQLFS offload): Keeping full 36G /swapfile for -j${{ inputs.jobs }} ==="
+            # Runs #39/#40: runner died mid-Phase-2 during OTA packaging (empty logs,
+            # steps 15-19 never ran); Run #38 showed / at 96% during OTA. The 36G
+            # /swapfile and the sparse /build pool compete for the same physical
+            # disk, so shrink swap 36G -> 20G to free 16G on / for the runner
+            # agent and OTA temp files. 20G swap + 16G RAM is ample for the
+            # remaining packaging actions at -j2.
+            echo "=== Phase 2 (TierSQLFS offload): Shrinking /swapfile 36G -> 20G for -j${{ inputs.jobs }} (OTA disk headroom) ==="
+            sudo swapoff /swapfile
+            sudo rm -f /swapfile
+            sudo fallocate -l 20G /swapfile
+            sudo chmod 600 /swapfile
+            sudo mkswap /swapfile
+            sudo swapon /swapfile
           else
             echo "=== Phase 2 (local source): Shrinking /swapfile 36G -> 24G for -j${{ inputs.jobs }} ==="
             sudo swapoff /swapfile
