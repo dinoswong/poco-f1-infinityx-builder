@@ -693,17 +693,60 @@ jobs:
               "$GITHUB_WORKSPACE/scripts/phase1-graph-release.sh" key /build/patches /build/keys
             )"
             echo "=== Phase 1 graph key: ${PHASE1_KEY} (graph: ${PHASE1_GRAPH_TAG}, out-ckpt: ${OUT_CKPT_TAG}) ==="
+            # Diagnostic: print PHASE1_KEY inputs (hashes only, no secret values)
+            # so a future key change is attributable to a specific file/env.
+            echo "--- PHASE1_KEY inputs ---"
+            echo "SOURCE_SNAPSHOT_REPO=${{ inputs.source_snapshot_repo }} SOURCE_SNAPSHOT_TAG=${{ inputs.source_snapshot_tag }} ROM_BRANCH=${{ inputs.rom_branch }} BUILD_TYPE=${{ inputs.build_type }} WITH_GAPPS=${{ inputs.with_gapps }} TRIM_ANDROID=${{ inputs.trim_android }}"
+            echo "SKIP_ABI_CHECKS=${SKIP_ABI_CHECKS:-} ALLOW_MISSING_DEPENDENCIES=${ALLOW_MISSING_DEPENDENCIES:-} CC_WRAPPER=${CC_WRAPPER:-} SOONG_NINJA=${SOONG_NINJA:-} BUILD_USERNAME=${BUILD_USERNAME:-} BUILD_HOSTNAME=${BUILD_HOSTNAME:-}"
+            if [ -d /build/patches ]; then (cd /build/patches && find . -type f | LC_ALL=C sort | xargs -r sha256sum); fi
+            for f in keys.mk Android.bp BUILD.bazel; do
+              if [ -f "/build/keys/$f" ]; then (cd /build/keys && sha256sum "$f"); fi
+            done
+            echo "--- end PHASE1_KEY inputs ---"
 
-            # For bacon builds, try full incremental out/ checkpoint first (supersedes phase1-graph)
+            # For bacon builds, try full incremental out/ checkpoint first (supersedes phase1-graph).
+            # Salvage fallback: if a previous-key checkpoint is further along
+            # (smaller remaining_actions) than the current-key one, restore it
+            # instead; patches-src touch logic in the restore script makes
+            # Ninja rebuild only affected targets. Save still uses PHASE1_KEY.
             if [ "${{ inputs.build_target }}" = "bacon" ] && [ "${{ inputs.use_out_checkpoint }}" = "true" ]; then
               chmod +x "$GITHUB_WORKSPACE/scripts/out-checkpoint-release.sh"
+              ckpt_remaining() {
+                curl -fsSL --retry 3 --retry-delay 2 \
+                  "https://github.com/${GITHUB_REPOSITORY}/releases/download/${OUT_CKPT_TAG}/out-ckpt-$1.manifest.txt" 2>/dev/null \
+                  | awk -F= '/^# remaining_actions=/{print $2; exit}'
+              }
+              RESTORE_KEY="${PHASE1_KEY}"
+              CUR_REM="$(ckpt_remaining "${PHASE1_KEY}" || true)"
+              echo "[out-ckpt] current key ${PHASE1_KEY} remaining=${CUR_REM:-none}"
+              for SALVAGE_KEY in 40ce295b2829; do
+                [ "$SALVAGE_KEY" = "${PHASE1_KEY}" ] && continue
+                SALV_REM="$(ckpt_remaining "$SALVAGE_KEY" || true)"
+                echo "[out-ckpt] salvage key ${SALVAGE_KEY} remaining=${SALV_REM:-none}"
+                if [ -n "$SALV_REM" ] && { [ -z "$CUR_REM" ] || [ "$SALV_REM" -lt "$CUR_REM" ]; }; then
+                  echo "[out-ckpt] Salvage: restoring further-along checkpoint key=${SALVAGE_KEY} (remaining=${SALV_REM}) instead of key=${PHASE1_KEY} (remaining=${CUR_REM:-none})"
+                  RESTORE_KEY="$SALVAGE_KEY"
+                  CUR_REM="$SALV_REM"
+                fi
+              done
               if "$GITHUB_WORKSPACE/scripts/out-checkpoint-release.sh" restore \
-                  "${GITHUB_REPOSITORY}" "${OUT_CKPT_TAG}" "${PHASE1_KEY}" /build/out /build/patches-src; then
+                  "${GITHUB_REPOSITORY}" "${OUT_CKPT_TAG}" "${RESTORE_KEY}" /build/out /build/patches-src; then
                 OUT_CKPT_HIT=1
                 PHASE1_HIT=1
               else
                 ckpt_rc=$?
                 [ "$ckpt_rc" -eq 2 ] || exit "$ckpt_rc"
+                if [ "$RESTORE_KEY" != "${PHASE1_KEY}" ]; then
+                  echo "[out-ckpt] Salvage restore missed; falling back to current key ${PHASE1_KEY}"
+                  if "$GITHUB_WORKSPACE/scripts/out-checkpoint-release.sh" restore \
+                      "${GITHUB_REPOSITORY}" "${OUT_CKPT_TAG}" "${PHASE1_KEY}" /build/out /build/patches-src; then
+                    OUT_CKPT_HIT=1
+                    PHASE1_HIT=1
+                  else
+                    ckpt_rc=$?
+                    [ "$ckpt_rc" -eq 2 ] || exit "$ckpt_rc"
+                  fi
+                fi
               fi
             fi
 
