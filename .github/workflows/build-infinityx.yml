@@ -719,7 +719,7 @@ jobs:
               RESTORE_KEY="${PHASE1_KEY}"
               CUR_REM="$(ckpt_remaining "${PHASE1_KEY}" || true)"
               echo "[out-ckpt] current key ${PHASE1_KEY} remaining=${CUR_REM:-none}"
-              for SALVAGE_KEY in 40ce295b2829; do
+              for SALVAGE_KEY in 40ce295b2829 f8132785ff49 a9ab129e5e36; do
                 [ "$SALVAGE_KEY" = "${PHASE1_KEY}" ] && continue
                 SALV_REM="$(ckpt_remaining "$SALVAGE_KEY" || true)"
                 echo "[out-ckpt] salvage key ${SALVAGE_KEY} remaining=${SALV_REM:-none}"
@@ -1019,8 +1019,8 @@ jobs:
           if [ "$rc" -ne 0 ] && [ "$rc" -ne 124 ]; then
             FAIL_LINE=$(grep -n '^FAILED:' "$PHASE2_LOG" 2>/dev/null | tail -n 1 | cut -d: -f1 || true)
             if [ -n "$FAIL_LINE" ]; then
-              echo "=== Last FAILED block (from line ${FAIL_LINE}, max 200 lines) ==="
-              sed -n "${FAIL_LINE},$((FAIL_LINE + 199))p" "$PHASE2_LOG" || true
+              echo "=== Last FAILED block (from line ${FAIL_LINE}, max 2000 lines) ==="
+              sed -n "${FAIL_LINE},$((FAIL_LINE + 1999))p" "$PHASE2_LOG" || true
             fi
             echo "=== Tail of ${PHASE2_LOG} (last 80 lines) ==="
             tail -n 80 "$PHASE2_LOG" || true
