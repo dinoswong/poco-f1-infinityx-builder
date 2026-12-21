@@ -49,7 +49,7 @@ on:
       tools_tag:
         description: 'Release tag in source_snapshot_repo containing tiersqlfs-offload-ubuntu2404-x86_64.tar.zst'
         required: false
-        default: 'tiersqlfs-tools-v1'
+        default: 'tiersqlfs-tools-v3'
       build_target:
         description: 'Build target (bacon = full ROM after m nothing; nothing = Soong warmup/verify only)'
         required: true
