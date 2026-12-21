@@ -5,7 +5,7 @@ GitHub Actions cloud build pipeline for **Project Infinity-X (Android 17, GApps)
 ## Architecture & Files
 - [`manifests/beryllium.xml`](manifests/beryllium.xml): Local manifest referencing matched Android 17 / Kernel 4.19 `Pruthvik007` device (`infinity-17`), vendor (`lineage-23.2`), kernel (`17.0`), `hardware/xiaomi` (`lineage-24.0`), MIUI Camera, and Sony Dolby trees.
 - [`.github/workflows/build-infinityx.yml`](.github/workflows/build-infinityx.yml): Manual (`workflow_dispatch`) single-concurrency build pipeline featuring:
-  - **TierSQLFS RO Source Offload** (`scripts/tiersqlfs-mount-build.sh`): Mounts immutable 2.09M-entry Android 17 source snapshot (`dinoswong/poco-f1-infinityx-source@src-a17-f9f1af981f8c`) read-only via pinned SHA-256 `tiersqlfs-tools-v1`, 24 GiB local `t3-cache` + 2 GiB fallback `http-cache`, skipping ~22 min `repo sync` and freeing >90 GiB on `/build`.
+  - **TierSQLFS RO Source Offload** (`scripts/tiersqlfs-mount-build.sh`): Mounts immutable 2.09M-entry Android 17 source snapshot (`dinoswong/poco-f1-infinityx-source@src-a17-f9f1af981f8c`) read-only via pinned SHA-256 `tiersqlfs-tools-v3`, 24 GiB local `t3-cache` + 2 GiB fallback `http-cache`, skipping ~22 min `repo sync` and freeing >90 GiB on `/build`.
   - **Phase 1 Soong/Kati Graph Cache** (`scripts/phase1-graph-release.sh`): Persists and restores `/build/out` after `m nothing` (`soong-graph-beryllium-a17`), verified with `SOONG_ENFORCE_NO_REANALYSIS=true` in Run #15 (`50067173330`, 45s `m nothing`).
   - **Atomic Rolling 20 GiB `ccache`** (`scripts/ccache-release.sh`): Generation-versioned 1.8 GiB streaming chunks in `ccache-beryllium-a17` with atomic manifest switch, previous-generation rollback fallback, and monotonic shrink protection (Run #16 `50118684761` recorded 72.32% hit rate across 42,201 calls up to 52% progress).
   - **Memory & Swap Tuning**: `zswap` (`zstd`, `max_pool_percent=40`) + `36G` raw `/swapfile` directly on `/` + `SetGCPercent(60)` / `SetMemoryLimit(36GiB)` in `soong_build/main.go` + `_JAVA_OPTIONS="-Xmx4g"` + `-j4` Phase 2 compilation + 5h15m wall-clock soft timeout (`exit 124`).
@@ -29,7 +29,7 @@ Go to **Actions → Build Infinity-X (POCO F1 beryllium) → Run workflow** and 
 - `ccache_size_gb`: `20`
 - `source_snapshot_repo`: `dinoswong/poco-f1-infinityx-source`
 - `source_snapshot_tag`: `src-a17-f9f1af981f8c`
-- `tools_tag`: `tiersqlfs-tools-v1`
+- `tools_tag`: `tiersqlfs-tools-v3`
 - `build_target`: `bacon` (or `nothing` with `enforce_no_reanalysis=true` for cache-hit verification)
 
 ## Build Outputs
